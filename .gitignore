@@ -12,3 +12,8 @@ CMakeLists.txt.user*
 .idea
 /cmake-build*
 .qtcreator
+/android-sdk/
+/.kpat-toolchain/
+/local.properties
+*.keystore
+*.jks

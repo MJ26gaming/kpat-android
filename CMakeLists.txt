@@ -8,6 +8,15 @@ set(RELEASE_SERVICE_VERSION "${RELEASE_SERVICE_VERSION_MAJOR}.${RELEASE_SERVICE_
 
 project(kpat VERSION ${RELEASE_SERVICE_VERSION})
 
+option(KPAT_BUILD_MOBILE "Build the Qt Widgets mobile application" ${ANDROID})
+if (KPAT_BUILD_MOBILE)
+    if (NOT ANDROID)
+        include(CTest)
+    endif()
+    add_subdirectory(src/mobile)
+    return()
+endif()
+
 set(QT_MIN_VERSION "6.5.0")
 set(KF_MIN_VERSION "6.0.0")
 
