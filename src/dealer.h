@@ -231,6 +231,8 @@ private:
 
     SolverInterface *m_solver;
     SolverThread *m_solverThread;
+    void invalidateSolver();
+    quint64 m_solverGeneration = 0;
     QList<MOVE> m_winningMoves;
 
     KCard *m_peekedCard;

@@ -148,10 +148,12 @@ public:
     {
     }
 
+    quint64 generation = 0;
+
     void run() override
     {
         SolverInterface::ExitStatus result = m_solver->patsolve();
-        Q_EMIT finished(result);
+        Q_EMIT finished(result, generation);
     }
 
     void abort()
@@ -161,7 +163,7 @@ public:
     }
 
 Q_SIGNALS:
-    void finished(int result);
+    void finished(int result, quint64 generation);
 
 private:
     SolverInterface *m_solver;
@@ -587,6 +589,7 @@ QList<PatPile *> DealerScene::patPiles() const
 
 void DealerScene::cardsMoved(const QList<KCard *> &cards, KCardPile *oldPile, KCardPile *newPile)
 {
+    invalidateSolver();
     PatPile *newPatPile = dynamic_cast<PatPile *>(newPile);
     PatPile *oldPatPile = dynamic_cast<PatPile *>(oldPile);
 
@@ -651,9 +654,13 @@ bool DealerScene::isHintActive() const
 QList<MoveHint> DealerScene::getSolverHints()
 {
     QList<MoveHint> hintList;
-
-    if (m_solverThread && m_solverThread->isRunning())
-        m_solverThread->abort();
+    invalidateSolver();
+    if (m_solverThread && m_solverThread->isRunning()) {
+        m_solverThread->wait();
+        if (!isDemoActive()) {
+            startSolver();
+        }
+    }
 
     solver()->translate_layout();
     solver()->patsolve(1);
@@ -814,6 +821,7 @@ void DealerScene::startNew(int dealNumber)
 
 void DealerScene::resetInternals()
 {
+    invalidateSolver();
     stop();
 
     setKeyboardModeActive(false);
@@ -1077,6 +1085,7 @@ void DealerScene::undoOrRedo(bool undo)
     QStack<GameState *> &toStack = undo ? m_redoStack : m_undoStack;
 
     if (!fromStack.isEmpty() && m_currentState) {
+        invalidateSolver();
         // If we're undoing, we use the oldStates of the changes of the current
         // state. If we're redoing, we use the newStates of the changes of the
         // nextState.
@@ -1216,6 +1225,7 @@ void DealerScene::takeState()
         qDeleteAll(m_redoStack);
         m_redoStack.clear();
     }
+    invalidateSolver();
     m_currentState = new GameState(changes, getGameState());
 
     Q_EMIT redoPossible(false);
@@ -1347,6 +1357,15 @@ int DealerScene::speedUpTime(int delay) const
         return qMax<int>(delay * m_dropSpeedFactor, DURATION_AUTODROP_MINIMUM);
 }
 
+void DealerScene::invalidateSolver()
+{
+    // A finished signal may already be queued, even after wait() returns.
+    ++m_solverGeneration;
+    if (m_solverThread && m_solverThread->isRunning()) {
+        m_solver->stopExecution();
+    }
+}
+
 void DealerScene::stopAndRestartSolver()
 {
     if (m_toldAboutLostGame || m_toldAboutWonGame) // who cares?
@@ -1374,8 +1393,13 @@ void DealerScene::slotSolverEnded()
     Q_EMIT solverStateChanged(i18n("Solver: Calculating…"));
     if (!m_solverThread) {
         m_solverThread = new SolverThread(m_solver);
-        connect(m_solverThread, &SolverThread::finished, this, &DealerScene::slotSolverFinished);
+        connect(m_solverThread, &SolverThread::finished, this, [this](int result, quint64 generation) {
+            if (generation == m_solverGeneration) {
+                slotSolverFinished(result);
+            }
+        });
     }
+    m_solverThread->generation = ++m_solverGeneration;
     m_solverThread->start(m_solverEnabled ? QThread::IdlePriority : QThread::NormalPriority);
 }
 
@@ -1546,8 +1570,12 @@ bool DealerScene::newCards()
 
 void DealerScene::setSolver(SolverInterface *s)
 {
-    delete m_solver;
+    invalidateSolver();
+    if (m_solverThread) {
+        m_solverThread->wait();
+    }
     delete m_solverThread;
+    delete m_solver;
     m_solver = s;
     m_solverThread = nullptr;
 }
