@@ -73,3 +73,13 @@ if (WITH_BH_SOLVER)
     add_dependencies(SolverFormatTest kpat)
 
 endif()
+
+find_package(Threads REQUIRED)
+kde_source_files_enable_exceptions(../src/patsolve/spidersearch.cpp spidersearch.cpp)
+ecm_add_test(
+    spidersearch.cpp
+    ../src/patsolve/spidersearch.cpp
+    TEST_NAME SpiderSearchTest
+    LINK_LIBRARIES Qt6::Test Threads::Threads
+    NAME_PREFIX "kpat-"
+)

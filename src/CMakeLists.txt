@@ -56,6 +56,7 @@ target_sources(kpat PRIVATE
     patsolve/simonsolver.cpp
     spider.cpp
     patsolve/spidersolver2.cpp
+    patsolve/spidersearch.cpp
     yukon.cpp
     patsolve/yukonsolver.cpp
     kpat.qrc
@@ -81,7 +82,11 @@ ecm_qt_declare_logging_category(kpat
 file(GLOB ICONS_SRCS "${CMAKE_SOURCE_DIR}/icons/*-apps-kpat.png")
 ecm_add_app_icon(kpat ICONS ${ICONS_SRCS})
 
+find_package(Threads REQUIRED)
+kde_source_files_enable_exceptions(patsolve/spidersearch.cpp patsolve/spidersolver2.cpp)
+
 target_link_libraries(kpat
+    Threads::Threads
     KDEGames6
     KF6::Crash
     KF6::DBusAddons
