@@ -46,9 +46,14 @@ packaging. Qt Test is a Linux development dependency.
   `Played` starts at the first move. A win counts once per attempt even
   across undo and redo. Restart resets the clock and moves for the same
   attempt.
+- An unreadable session is renamed with a `.bad` suffix and a new deal
+  starts. Spider keeps its statistics when only the journal is invalid.
 - Hints rank legal moves using visible information or follow a verified
-  solution. The status bar checks the current position after a short pause
-  in play. Changing position cancels obsolete searches, and backgrounding
+  solution. Following them never repeats a position. Klondike suggests a
+  draw only while a card in the stock or waste could be played. The status bar checks the current position after a short pause
+  in play. Undo, redo and moves along a known solution keep that solution
+  without searching. After an undo, Hint searches for a win that starts with
+  a different move and shows the undone one if it finds none. Other changes cancel obsolete searches, and backgrounding
   suspends the check. A found winning path proves solvability. A position
   with no legal moves is unsolvable, and an inconclusive search reports
   unknown.
@@ -143,7 +148,9 @@ their own save journals. On the S24, switching from Spider to Klondike,
 tap-to-move, stock draw, undo, force-stop recovery and redo passed. The
 Spider save was byte-identical after the test.
 
-FreeCell is the next implementation slice. Pyramid and TriPeaks have
+FreeCell is playable from the Games picker with desktop deal numbering.
+Linux tests cover the numbered deal, the sequence limit, cells,
+foundations, resume and win detection. Pyramid and TriPeaks have
 no equivalent model in this checkout. Validate their layouts and rules
 with self-contained fixtures. Add each picker entry when its game is
 playable.
@@ -169,9 +176,8 @@ interaction interrupts motion without changing the move journal.
 * Linux Release build and all five mobile CTests passed, including button
   rendering, animation, interrupted undo/redo and solver checks.
 * The existing Qt 6.11.2 source kit built an arm64-v8a debug APK with
-  optimized C++ code. To reproduce the optimization, configure the Android
-  build tree with `-DCMAKE_CXX_FLAGS_DEBUG=-O3` before running
-  `tools/android/build-apk.sh app` on that tree. The deployment tree was
+  optimized C++ code. `tools/android/build-apk.sh app` now passes the same
+  `-O3` flag by default. The deployment tree was
   `build-solver/ui-apk`.
 * APK v2 signature, native ABI, ELF and 16 KiB ZIP alignment checks passed.
   Wireless ADB installed the update in place on the Galaxy S24. The final

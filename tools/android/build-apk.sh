@@ -89,7 +89,9 @@ PROPERTIES
 build_dir=${KPAT_ANDROID_BUILD_DIR:-"$repo/build-android-$mode"}
 args=()
 if [[ $mode == app ]]; then
-    args+=(-DKPAT_BUILD_MOBILE=ON)
+    # Qt packages other build types as unsigned release APKs. Keep the debug
+    # package, but optimize the C++ code for the solver's time limit.
+    args+=(-DKPAT_BUILD_MOBILE=ON "-DCMAKE_CXX_FLAGS_DEBUG=${KPAT_CXX_FLAGS_DEBUG--O3}")
 fi
 if [[ -n ${KPAT_QT_HOST:-} ]]; then
     args+=("-DQT_HOST_PATH=$KPAT_QT_HOST")

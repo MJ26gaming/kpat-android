@@ -239,6 +239,9 @@ The script checks native ELF tools, cross-links a C++ probe, builds Qt's
 It also checks `zipalign -c -P 16 4` and the ABI and ELF load alignment
 of every APK native library. It prints the verified APK path.
 `KPAT_JOBS` overrides the default of two compiler jobs.
+The `app` mode compiles the debug-signed package with `-O3`, since the
+solver has a fixed time limit. Set `KPAT_CXX_FLAGS_DEBUG='-O0 -g'` for
+source-level debugging.
 Use a separate `KPAT_ANDROID_BUILD_DIR` for each mode when switching between
 the prebuilt and locally installed Qt target kits. The ignored
 `build-android-gradle` directory holds the Gradle cache and native

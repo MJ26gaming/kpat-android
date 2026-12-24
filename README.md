@@ -1,7 +1,9 @@
+Foreword: This is a vibecoded port/fork. I used GPT 6.3 astra and Opus 5.6. I don't plan on maintaining this, but it seems like there's some good optimziations for spider's solver.
+
 # KPat Mobile
 
 KPat Mobile is a portrait-first solitaire application built in the KPatience
-source tree. Spider and draw-one Klondike are available in the **Games**
+source tree. Spider, draw-one Klondike and FreeCell are available in the **Games**
 picker. The Qt Widgets interface runs natively on Linux and on Android
 arm64-v8a. Each game keeps its own saved deal and move history.
 
@@ -25,6 +27,13 @@ The status bar marks a position **Solvable** once a winning path is found.
 Play numbered draw-one deals with stock recycling, automatic tap moves,
 drag-and-drop, hints, undo, redo, restart, and automatic resume. Tap the
 face-down stock to draw. Tap the empty stock slot to recycle the waste.
+
+### FreeCell
+
+Play numbered deals with four free cells, using the same numbering as
+desktop KPat. Sequence moves are limited by the empty cells and columns.
+Tap moves, drag-and-drop, hints, undo, redo, restart, and automatic resume
+work as in Klondike.
 
 The Linux mobile build and tests pass on Fedora Asahi Remix. The same
 machine builds signed ARM64 debug APKs for the standalone Widgets probe
