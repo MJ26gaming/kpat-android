@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <memory_resource>
 #include <mutex>
@@ -183,37 +184,24 @@ int rank(Byte card)
     return card & 15;
 }
 
-struct Column {
+// Summary of one column. Rescanning its cards gives the same values.
+struct Pile {
     uint64_t hash = 0;
-    Byte cards[104]{};
-    int count = 0;
-    int chaos = 0;
-    int sequence = 0;
-
-    Byte top() const
-    {
-        return count ? cards[count - 1] : 0;
-    }
+    Byte count = 0;
+    Byte chaos = 0;
+    Byte sequence = 0;
+    Byte top = 0;
+    Byte bottom = 0;
 
     void append(Byte card)
     {
+        const bool joined = (top & 64) && top == card + 1;
         hash = combine(hash, card);
-        if (count && (top() & 64) && top() == card + 1) {
-            ++sequence;
-        } else {
-            sequence = 1;
-            ++chaos;
-        }
-        cards[count++] = card;
-    }
-
-    void truncate(int size)
-    {
-        count = chaos = sequence = 0;
-        hash = 0;
-        for (int i = 0; i < size; ++i) {
-            append(cards[i] | (i + 1 == size ? 64 : 0));
-        }
+        sequence = joined ? sequence + 1 : 1;
+        chaos += !joined;
+        bottom = count ? bottom : card;
+        top = card;
+        ++count;
     }
 };
 
@@ -234,39 +222,72 @@ struct Stock {
 
 struct Candidate {
     int64_t id;
+    uint32_t order; // Lower is better. See Expansion::evaluate().
     Step move;
     uint16_t parent;
     Byte group;
     Byte off;
-    Byte chaos;
-    Byte ready;
-    Byte empty;
 
+    // Branches on these comparisons would be unpredictable.
     bool operator<(const Candidate &other) const
     {
-        if (chaos != other.chaos) {
-            return chaos < other.chaos;
-        }
-        if (ready != other.ready) {
-            return ready > other.ready;
-        }
-        if (!chaos) {
-            if (empty != other.empty) {
-                return empty > other.empty;
-            }
-            if (off != other.off) {
-                return off < other.off;
-            }
-        }
-        return id < other.id;
+        return (order < other.order) | ((order == other.order) & (id < other.id));
     }
 };
 
+// The columns share one array, bottom to top, to keep copies small.
 struct Board {
-    Column columns[10];
-    int row = 5;
-    int off = 0;
-    Step path[MaxDepth]{};
+    Pile piles[10];
+    Byte cards[104]{};
+    Byte start[11]{};
+    Byte row = 5;
+    Byte off = 0;
+
+    const Byte *column(int i) const
+    {
+        return cards + start[i];
+    }
+
+    // Replace this board with the result of a move on another one.
+    void assign(const Board &from, Step move, const Stock &stock)
+    {
+        std::copy(std::begin(from.piles), std::end(from.piles), piles);
+        row = from.row + (move.kind == Step::Deal);
+        off = from.off + (move.kind == Step::Collect ? 13 : 0);
+        int size = 0;
+        auto put = [&](const Byte *first, int count) {
+            std::memcpy(cards + size, first, count);
+            size += count;
+        };
+        for (int i = 0; i < 10; ++i) {
+            start[i] = size;
+            const int count = from.piles[i].count;
+            if (move.kind == Step::Deal) {
+                put(from.column(i), count);
+                cards[size] = stock.position.stock[from.row][i] | 64;
+                piles[i].append(cards[size++]);
+            } else if (i == move.from) {
+                put(from.column(i), move.index);
+                if (move.index) {
+                    cards[size - 1] |= 64;
+                }
+                piles[i] = {};
+                for (int k = start[i]; k < size; ++k) {
+                    piles[i].append(cards[k]);
+                }
+            } else {
+                put(from.column(i), count);
+                if (move.kind == Step::Transfer && i == move.to) {
+                    const int moved = size;
+                    put(from.column(move.from) + move.index, from.piles[move.from].count - move.index);
+                    for (int k = moved; k < size; ++k) {
+                        piles[i].append(cards[k]);
+                    }
+                }
+            }
+        }
+        start[10] = size;
+    }
 
     // Search prunes some legal splits and moves to empty columns. Never
     // infer a dead end from the pruned move list alone.
@@ -275,13 +296,14 @@ struct Board {
         if (row < 5) {
             return false;
         }
-        for (const auto &from : columns) {
+        for (int i = 0; i < 10; ++i) {
+            const auto &from = piles[i];
             if (!from.count || from.sequence == 13) {
                 return false;
             }
             for (int n = 1; n <= from.sequence; ++n) {
-                for (const auto &to : columns) {
-                    if (&from != &to && rank(to.top()) == rank(from.cards[from.count - n]) + 1) {
+                for (int j = 0; j < 10; ++j) {
+                    if (i != j && rank(piles[j].top) == rank(column(i)[from.count - n]) + 1) {
                         return false;
                     }
                 }
@@ -289,107 +311,188 @@ struct Board {
         }
         return true;
     }
+};
 
-    // Complete runs are explicit, forced moves in desktop demo mode.
-    template<typename Emit>
-    void moves(Emit emitMove) const
+// Scores the children of one board without building them. Work that they
+// share is done once, and each child updates only the columns it changes.
+class Expansion
+{
+public:
+    Expansion(const Board &from, int index, const Stock &undealt)
+        : board(from)
+        , stock(undealt)
+        , parent(index)
     {
-        bool empty = false;
         for (int i = 0; i < 10; ++i) {
-            if (columns[i].sequence >= 13) {
-                emitMove(Step{Step::Collect, Byte(i), 0, Byte(columns[i].count - 13)});
+            const auto &pile = piles[i] = board.piles[i];
+            hashes[i + 1] = combine(hashes[i], pile.hash);
+            topped[rank(pile.top)] |= 1u << i;
+            totals.add(pile);
+        }
+    }
+
+    // Identity of the board itself, as its parent would have scored it.
+    uint64_t id() const
+    {
+        return uint64_t(evaluate(Step{}, 0, totals, board.row, board.off).id);
+    }
+
+    template<typename Emit>
+    void run(Emit emitChild)
+    {
+        // Complete runs are explicit, forced moves in desktop demo mode.
+        for (int i = 0; i < 10; ++i) {
+            if (piles[i].sequence >= 13) {
+                Pile cuts[14];
+                shorten(i, 13, 13, cuts);
+                auto sums = totals;
+                sums.remove(piles[i]);
+                sums.add(cuts[13]);
+                const Step step{Step::Collect, Byte(i), 0, Byte(piles[i].count - 13)};
+                piles[i] = cuts[13];
+                emitChild(evaluate(step, i, sums, board.row, board.off + 13));
                 return;
             }
-            empty |= !columns[i].count;
         }
+
+        const unsigned empty = topped[0];
+        Pile cuts[14];
         for (int i = 0; i < 10; ++i) {
-            const auto &from = columns[i];
+            const Pile from = piles[i];
+            const Byte *cards = board.column(i);
+            bool ready = false;
             for (int n = 1; n <= from.sequence; ++n) {
-                int index = from.count - n;
-                Byte card = from.cards[index];
-                bool broken = n < from.sequence;
-                bool usedEmpty = false;
-                for (int j = 0; j < 10; ++j) {
-                    if (i == j) {
+                const int index = from.count - n;
+                const Byte card = cards[index];
+                const bool broken = n < from.sequence;
+                unsigned targets = topped[rank(card) + 1] & ~(1u << i);
+                if (board.row < 5) {
+                    targets |= empty;
+                } else if (index && !broken) {
+                    targets |= empty & (~empty + 1); // Any one of them will do.
+                }
+                for (int j = 0; targets >> j; ++j) {
+                    if (!(targets >> j & 1)) {
                         continue;
                     }
-                    const auto &to = columns[j];
-                    if (to.count) {
-                        if (rank(to.top()) != rank(card) + 1) {
-                            continue;
-                        }
-                        if (broken && (to.top() != card + 1 || to.sequence + n <= from.sequence)) {
-                            continue;
-                        }
-                    } else if (row == 5) {
-                        if (usedEmpty || !index || broken) {
-                            continue;
-                        }
-                        usedEmpty = true;
+                    const Pile to = piles[j];
+                    if (broken && to.count && (to.top != card + 1 || to.sequence + n <= from.sequence)) {
+                        continue;
                     }
-                    emitMove(Step{Step::Transfer, Byte(i), Byte(j), Byte(index)});
+                    if (!ready) {
+                        shorten(i, 1, from.sequence, cuts);
+                        ready = true;
+                    }
+                    piles[i] = cuts[n];
+                    for (int k = index; k < from.count; ++k) {
+                        piles[j].append(cards[k]);
+                    }
+                    auto sums = totals;
+                    sums.remove(from);
+                    sums.remove(to);
+                    sums.add(piles[i]);
+                    sums.add(piles[j]);
+                    emitChild(evaluate(Step{Step::Transfer, Byte(i), Byte(j), Byte(index)}, std::min(i, j), sums, board.row, board.off));
+                    piles[j] = to;
                 }
+                piles[i] = from;
             }
         }
-        if (!empty && row < 5) {
-            emitMove(Step{Step::Deal, Byte(row), 0, 0});
-        }
-    }
 
-    void apply(Step move, const Stock &stock)
-    {
-        if (move.kind == Step::Deal) {
-            const auto &cards = stock.position.stock[row++];
+        // Dealing changes every column, so it comes last.
+        if (!empty && board.row < 5) {
+            Totals sums;
             for (int i = 0; i < 10; ++i) {
-                columns[i].append(cards[i] | 64);
+                piles[i].append(stock.position.stock[board.row][i] | 64);
+                sums.add(piles[i]);
             }
-        } else {
-            auto &from = columns[move.from];
-            if (move.kind == Step::Collect) {
-                off += 13;
-            } else {
-                for (int i = move.index; i < from.count; ++i) {
-                    columns[move.to].append(from.cards[i]);
-                }
-            }
-            from.truncate(move.index);
+            emitChild(evaluate(Step{Step::Deal, board.row, 0, 0}, 0, sums, board.row + 1, board.off));
         }
     }
 
-    Candidate evaluate(int parent, Step step, const Stock &stock) const
-    {
-        uint64_t hash = 0;
+private:
+    struct Totals {
+        uint64_t tops = 0; // Four bits per rank count the columns it tops.
         int playable = 0;
         int chaos = 0;
         int empty = 0;
-        unsigned tops = 0, repeated = 0;
-        for (const auto &column : columns) {
-            hash = combine(hash, column.hash);
-            playable += column.sequence;
-            chaos += column.chaos;
-            empty += !column.count;
-            unsigned bit = 1u << rank(column.top());
-            repeated |= tops & bit;
-            tops |= bit;
+
+        void add(const Pile &pile)
+        {
+            tops += uint64_t(1) << (4 * rank(pile.top));
+            playable += pile.sequence;
+            chaos += pile.chaos;
+            empty += !pile.count;
+        }
+
+        void remove(const Pile &pile)
+        {
+            tops -= uint64_t(1) << (4 * rank(pile.top));
+            playable -= pile.sequence;
+            chaos -= pile.chaos;
+            empty -= !pile.count;
+        }
+    };
+
+    const Board &board;
+    const Stock &stock;
+    const int parent;
+    Pile piles[10];
+    uint64_t hashes[11]{}; // Combined hash of the columns before each one.
+    unsigned topped[16]{}; // Columns by the rank of their top card.
+    Totals totals;
+
+    // Set cuts[n] to a column without its last n cards, for each n in range.
+    void shorten(int i, int least, int most, Pile *cuts) const
+    {
+        const Byte *cards = board.column(i);
+        const int count = board.piles[i].count;
+        Pile pile;
+        if (count == most) {
+            cuts[most] = pile;
+        }
+        for (int size = 1; size <= count - least; ++size) {
+            if (size >= count - most) {
+                auto &cut = cuts[count - size];
+                cut = pile;
+                cut.append(cards[size - 1] | 64);
+            }
+            pile.append(cards[size - 1]);
+        }
+    }
+
+    // Columns before the first changed one keep their combined hash.
+    Candidate evaluate(Step step, int first, const Totals &sums, int row, int off) const
+    {
+        uint64_t hash = hashes[first];
+        for (int i = first; i < 10; ++i) {
+            hash = combine(hash, piles[i].hash);
         }
         for (int i = 0; i < 5; ++i) {
             hash = combine(hash, i < row ? 0 : stock.hashes[i]);
         }
-        // Discount a King or a bottom card connectable to another
-        // column. Exclude this column's top unless its rank occurs twice.
-        for (const auto &column : columns) {
-            if (column.count) {
-                int bottom = rank(column.cards[0]);
-                unsigned others = (tops ^ (1u << rank(column.top()))) | repeated;
-                chaos -= bottom == 13 || (others & (1u << (bottom + 1)));
-            }
+        // Discount a King or a bottom card connectable to another column.
+        int chaos = sums.chaos - sums.empty;
+        for (const auto &pile : piles) {
+            const int above = rank(pile.bottom) + 1;
+            const int others = int(sums.tops >> (4 * above) & 15) - (rank(pile.top) == above);
+            chaos -= pile.count && (above == 14 || others > 0);
         }
-        return {int64_t(hash), step, uint16_t(parent), Byte(5 - row), Byte(off),
-                Byte(std::max(0, chaos - empty)), Byte(playable + off + empty), Byte(empty)};
+        // Prefer low chaos, then more ready cards. Between boards without
+        // chaos prefer more empty columns, then fewer collected cards.
+        const uint32_t disorder = Byte(std::max(0, chaos));
+        const uint32_t ready = Byte(sums.playable + off + sums.empty);
+        const uint32_t order = disorder << 24 | (255 - ready) << 16 | (disorder ? 0 : (255 - sums.empty) << 8 | off);
+        return {int64_t(hash), order, step, uint16_t(parent), Byte(5 - row), Byte(off)};
     }
 };
 
 using Candidates = std::pmr::vector<Candidate>;
+
+int shard(uint64_t id)
+{
+    return int((id * 0x9e3779b97f4a7c15ULL) >> (64 - ShardBits));
+}
 
 // Linear probing keeps the global visited set at eight bytes per slot.
 // Multiplication distributes the low-entropy bits of the original key.
@@ -495,7 +598,7 @@ bool valid(const Position &position)
     return total == 104;
 }
 
-Status attempt(const Position &position, int width, Budget &budget, Team &team, Result &result, const std::function<bool()> &stop)
+Status attempt(const Position &position, int width, const std::optional<Step> &avoid, Budget &budget, Team &team, Result &result, const std::function<bool()> &stop)
 {
     Stock stock(position);
     std::pmr::vector<Board> beam(&budget), next(&budget);
@@ -508,11 +611,27 @@ Status attempt(const Position &position, int width, Budget &budget, Team &team, 
             break;
         }
     }
+    int size = 0;
     for (int i = 0; i < 10; ++i) {
+        initial.start[i] = size;
         for (auto card : position.columns[i]) {
-            initial.columns[i].append(card);
+            initial.piles[i].append(card);
+            initial.cards[size++] = card;
         }
     }
+    initial.start[10] = size;
+
+    // The moves that led to each retained board, by depth.
+    struct Link {
+        Step move;
+        uint16_t parent;
+    };
+    std::pmr::vector<std::pmr::vector<Link>> history(&budget);
+
+    const auto avoided = [&avoid](Step step) {
+        return avoid && step.kind == avoid->kind
+            && (step.kind == Step::Deal || (step.from == avoid->from && step.to == avoid->to && step.index == avoid->index));
+    };
 
     std::pmr::vector<Batch> batches(&budget);
     std::pmr::vector<Partition> partitions(&budget);
@@ -522,6 +641,11 @@ Status attempt(const Position &position, int width, Budget &budget, Team &team, 
     std::pmr::vector<Candidates> groups(&budget);
     groups.resize(Groups);
     Candidates selected(&budget);
+    if (avoid) {
+        // Do not return to the start and make the avoided move from there.
+        const auto id = Expansion(initial, 0, stock).id();
+        partitions[shard(id)].seen.insert(id);
+    }
 
     for (int depth = 1; depth <= MaxDepth; ++depth) {
         if (stop()) {
@@ -538,18 +662,9 @@ Status attempt(const Position &position, int width, Budget &budget, Team &team, 
             }
             int end = std::min(int(beam.size()), (b + 1) * BatchSize);
             for (int i = b * BatchSize; i < end; ++i) {
-                const Board &parent = beam[i];
-                Board child = parent;
-                parent.moves([&](Step step) {
-                    child.apply(step, stock);
-                    auto candidate = child.evaluate(i, step, stock);
-                    uint64_t mixed = uint64_t(candidate.id) * 0x9e3779b97f4a7c15ULL;
-                    bins[mixed >> (64 - ShardBits)].push_back(candidate);
-                    // Deal and collection are always last. Other children
-                    // need only the two changed columns restored.
-                    if (step.kind == Step::Transfer) {
-                        child.columns[step.from] = parent.columns[step.from];
-                        child.columns[step.to] = parent.columns[step.to];
+                Expansion(beam[i], i, stock).run([&](const Candidate &candidate) {
+                    if (depth > 1 || !avoided(candidate.move)) {
+                        bins[shard(candidate.id)].push_back(candidate);
                     }
                 });
             }
@@ -604,20 +719,23 @@ Status attempt(const Position &position, int width, Budget &budget, Team &team, 
             selected.insert(selected.end(), group.begin(), group.begin() + std::min(width, int(group.size())));
         }
         if (selected.empty()) {
-            return depth == 1 && beam.front().blocked() ? Status::NoSolution : Status::Unknown;
+            return depth == 1 && !avoid && beam.front().blocked() ? Status::NoSolution : Status::Unknown;
         }
         std::sort(selected.begin(), selected.end());
         next.resize(selected.size());
+        auto &links = history.emplace_back(selected.size());
         for (size_t i = 0; i < selected.size(); ++i) {
             const Candidate &candidate = selected[i];
-            Board &child = next[i];
-            child = beam[candidate.parent];
-            child.apply(candidate.move, stock);
-            child.path[depth - 1] = candidate.move;
+            links[i] = {candidate.move, candidate.parent};
             if (candidate.off == 104) {
-                result.path.assign(child.path, child.path + depth);
+                result.path.resize(depth);
+                for (int step = depth - 1, at = int(i); step >= 0; --step) {
+                    result.path[step] = history[step][at].move;
+                    at = history[step][at].parent;
+                }
                 return Status::Won;
             }
+            next[i].assign(beam[candidate.parent], candidate.move, stock);
         }
         beam.swap(next);
     }
@@ -628,9 +746,14 @@ Status attempt(const Position &position, int width, Budget &budget, Team &team, 
 Result search(const Position &position, const Options &options, const std::function<bool()> &cancelled)
 {
     Result result;
-    if (!valid(position) || options.width < 1 || options.width > 2000 || options.workers < 0 || options.workers > 8
-        || options.memoryMiB < 1 || options.memoryMiB > 1024 || options.milliseconds < 0
-        || (options.retryWidth && (options.retryWidth <= options.width || options.retryWidth > 2000))) {
+    std::vector<int> widths = options.narrowWidths;
+    widths.push_back(options.width);
+    if (options.retryWidth) {
+        widths.push_back(options.retryWidth);
+    }
+    const bool ascending = std::adjacent_find(widths.begin(), widths.end(), std::greater_equal<int>()) == widths.end();
+    if (!valid(position) || !ascending || widths.front() < 1 || widths.back() > 2000 || options.workers < 0 || options.workers > 8
+        || options.memoryMiB < 1 || options.memoryMiB > 1024 || options.milliseconds < 0) {
         result.status = Status::Limit;
         return result;
     }
@@ -649,10 +772,13 @@ Result search(const Position &position, const Options &options, const std::funct
         } else {
             Budget budget(options.memoryMiB);
             Team team(result.workers);
-            result.status = attempt(position, options.width, budget, team, result, stop);
-            if (result.status == Status::Unknown && options.retryWidth && !stop()) {
+            result.attempts = 0;
+            for (const int width : widths) {
                 ++result.attempts;
-                result.status = attempt(position, options.retryWidth, budget, team, result, stop);
+                result.status = attempt(position, width, options.avoid, budget, team, result, stop);
+                if (result.status != Status::Unknown || stop()) {
+                    break;
+                }
             }
         }
     } catch (const std::bad_alloc &) {

@@ -2,7 +2,8 @@
 
 Measured on 23 December 2026 against KPat commit `77d82731ebed1aa3d0e4c285e50bc4bc7b8b4acc`.
 
-**Recommendation.** Keep width 150. On the M1 Pro, four workers reduced mean
+**Recommendation.** Keep width 150 on the desktop. The mobile app tries
+20, 40 and 75 first (see [Narrow widths first](#narrow-widths-first)). On the M1 Pro, four workers reduced mean
 single-position latency from 186 to 76 ms compared with the new serial path.
 Eight reached 68 ms with higher CPU use. On the Galaxy S24, use one worker
 for background checks. Try width 300 after an inconclusive search when the
@@ -62,11 +63,14 @@ the original allocation and collision limitations.
   Automatic selection uses up to four workers, leaving one logical CPU
   available where possible. Workers dynamically claim batches of 32 parents.
   They sleep at phase boundaries and are joined on return or error.
-* Threads read a frozen beam and write separate batches. A scratch board
-  restores the two changed columns between transfers. A candidate stores a
-  parent index, step, hash and scores. Only survivors need retained boards
-  and paths. Rank masks track whether another column can accept a bottom
-  card, including the case of repeated top ranks.
+* Threads read a frozen beam and write separate batches. A child is
+  scored from its parent's column summaries and updates only the columns
+  its move changes. Column masks by top rank find the legal destinations.
+  A candidate stores a parent index, step, hash and packed ranking key.
+  Only survivors need boards, which hold all cards in one 104-byte array.
+  Moves are kept by depth, and a win follows parent indices back to the
+  root. Four-bit counts per rank track whether another column can accept
+  a bottom card, including the case of repeated top ranks.
 * Sixteen hash partitions each have a single writer per phase. Batches are
   consumed in parent order, so the first occurrence wins regardless of
   scheduling. Linear probing uses eight-byte keys. No lock is taken per
@@ -96,7 +100,8 @@ Desktop overrides are `KPAT_SPIDER_WORKERS` (0 automatic or 1–8),
 `KPAT_SPIDER_WIDTH` (default 150) and `KPAT_SPIDER_RETRY_WIDTH` (default
 0 disabled, otherwise greater than the first width). These settings do not
 change saved games. The mobile adapter uses one worker, a 96 MiB search
-budget and the existing four-second timeout. **Find solution** enables the
+budget and the existing four-second timeout. It tries widths 20, 40 and
+75 before 150. **Find solution** enables the
 300 retry and, if still unknown, the previous mobile heuristic for the
 remaining time. That fallback retains its own 45,000 expansion limit and
 does not use the C++ memory resource. Automatic checks skip both extra passes.
@@ -143,6 +148,47 @@ Each path entry is `kind.from.to.index/` with kind 0 transfer, 1 deal or 2
 collection. Index counts from the bottom. Every win must replay through
 `Game::play`, validate stock order and explicit removals against automatic
 collection, and end with eight completed runs. A mismatch fails the process.
+
+### Expansion rewrite
+
+Later on 23 December 2026, child scoring, board storage and ranking were
+rewritten without changing the search. Face-down deals 1–100 at each suit
+count, width 150 and one worker, gave the same paths, depths and counts
+as the version before it on all 400 positions. Four benchmark processes
+ran at once, so compare the columns with each other only.
+
+| Suits | Before, mean ms | After, mean ms | Speedup |
+|---|---:|---:|---:|
+| 1 | 241.7 | 188.6 | 1.28× |
+| 2 | 157.5 | 121.1 | 1.30× |
+| 3 | 144.9 | 113.4 | 1.28× |
+| 4 | 153.1 | 121.4 | 1.26× |
+
+The measurements below, including the Galaxy S24 section, predate this
+change. `MobileSpiderTest::searchCounts` pins the counts for one deal.
+
+### Narrow widths first
+
+```sh
+$b --deals 1-100 --suits 4 --narrow 20,40,75
+$b --deals 1-60 --rows 3 --suits 4 --narrow 20,40,75
+```
+
+Each width runs only if the one before it was inconclusive. One worker,
+face-down deals 1–100, four benchmark processes at once. Length includes
+collections.
+
+| Suits | Wins, 150 | Wins, narrow first | Mean ms | P95 ms | Mean length |
+|---|---:|---:|---:|---:|---:|
+| 1 | 100 | 100 | 178.6 → 21.0 | 286.3 → 41.3 | 102 → 108 |
+| 2 | 100 | 100 | 117.0 → 14.3 | 166.6 → 24.1 | 117 → 129 |
+| 3 | 99 | 100 | 112.0 → 16.2 | 151.0 → 27.4 | 135 → 153 |
+| 4 | 91 | 93 | 121.6 → 53.7 | 160.7 → 219.2 | 161 → 181 |
+
+Positions that no width solves pay for all of them. After dealing three
+rows of deals 1–60, two-suit means fell from 32.7 to 17.0 ms with 46 wins
+instead of 42. Four-suit means rose from 29.6 to 44.8 ms, and the maximum
+from 86 to 152 ms, with 13 wins instead of 10. Not yet timed on the phone.
 
 ### Individual solve latency at width 150
 

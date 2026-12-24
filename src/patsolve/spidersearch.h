@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace spidersolver2
@@ -29,10 +30,15 @@ enum class Status { Won, NoSolution, Unknown, Cancelled, Limit };
 
 struct Options {
     int width = 150;
+    // Smaller widths to try first, in ascending order. Most wins need far
+    // fewer boards, but each width that fails adds to the total time.
+    std::vector<int> narrowWidths;
     int workers = 0;
     int milliseconds = 0;
     int memoryMiB = 192;
     int retryWidth = 0;
+    // Look for a win that does not start with this move.
+    std::optional<Step> avoid;
 };
 
 struct Result {

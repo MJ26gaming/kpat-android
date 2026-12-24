@@ -67,6 +67,7 @@ int main(int argc, char **argv)
         {"repeat", "Repetitions", "count", "1"},
         {"workers", "Total workers including caller, 0 for automatic", "count", "1"},
         {"width", "Width per stock group", "count", "150"},
+        {"narrow", "Ascending widths to try first", "list", ""},
         {"retry", "Retry unknown at this width", "count", "0"},
         {"ms", "Wall budget in milliseconds", "ms", "0"},
         {"memory", "Search storage budget", "MiB", "192"},
@@ -88,6 +89,9 @@ int main(int argc, char **argv)
     };
     S::Options options;
     options.width = number(parser.value("width"), 1, 2000);
+    for (auto width : parser.value("narrow").split(',', Qt::SkipEmptyParts)) {
+        options.narrowWidths.push_back(number(width, 1, 2000));
+    }
     options.workers = number(parser.value("workers"), 0, 8);
     options.retryWidth = number(parser.value("retry"), 0, 2000);
     options.milliseconds = number(parser.value("ms"), 0, 3600000);
@@ -97,7 +101,7 @@ int main(int argc, char **argv)
     int suits = number(parser.value("suits"), 1, 4);
     int rows = number(parser.value("rows"), 0, 5);
 #ifdef BASELINE
-    if (cancel || options.milliseconds || options.retryWidth || options.workers != 1 || options.width != 150 || parser.isSet("memory")) {
+    if (cancel || options.milliseconds || options.retryWidth || !options.narrowWidths.empty() || options.workers != 1 || options.width != 150 || parser.isSet("memory")) {
         std::cerr << parser.helpText().toStdString();
         return 2;
     }
