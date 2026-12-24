@@ -27,6 +27,7 @@ private:
     bool save() const;
 
     QString m_path;
+    QString m_notice;
     Game m_game;
     TableauBoard<Game> *m_board;
     QLabel *m_heading;

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "spidergame.h"
 #include "spidersolver.h"
+#include "spiderposition.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QSet>
 #include <QTest>
 #include <numeric>
 
@@ -32,6 +34,9 @@ private Q_SLOTS:
     void completionAndWin();
     void saveAndResume();
     void solver();
+    void searchCounts();
+    void avoidUndoneMove();
+    void hintsNeverRepeat();
     void legalPlayConservesCards();
 };
 
@@ -215,6 +220,72 @@ void MobileSpiderTest::solver()
         QVERIFY(position.apply(move));
     }
     QVERIFY(position.won());
+}
+
+void MobileSpiderTest::avoidUndoneMove()
+{
+    const auto start = Game({24, 1, false}).position();
+    const auto usual = solve(start);
+    QVERIFY(usual);
+    const auto other = solve(start, {}, false, usual->front());
+    QVERIFY(other);
+    QVERIFY(!(other->front() == usual->front()));
+    auto position = start;
+    for (const auto move : *other) {
+        QVERIFY(position.apply(move));
+        QVERIFY(!(position == start));
+    }
+    QVERIFY(position.won());
+
+    const auto suggested = hint(start);
+    QVERIFY(suggested);
+    const auto alternative = hint(start, suggested);
+    QVERIFY(alternative && start.canApply(*alternative));
+    QVERIFY(!(*alternative == *suggested));
+
+    // Only the ace completes this run.
+    Position endgame;
+    endgame.completed = QByteArray(7, char(Spades));
+    for (int rank = 13; rank > 1; --rank) {
+        endgame.columns[0].append(makeCard(rank, Spades));
+    }
+    endgame.columns[1].append(makeCard(1, Spades));
+    const Move last{1, 0, 0};
+    QVERIFY(solve(endgame));
+    QVERIFY(!solve(endgame, {}, false, last));
+    const auto needed = hint(endgame, last);
+    QVERIFY(needed && *needed == last);
+}
+
+void MobileSpiderTest::searchCounts()
+{
+    // Speedups must not change which positions the search visits. Update
+    // these only for an intended change to ranking, pruning or hashing.
+    const auto result = spidersolver2::search(solverPosition(Game({1, 1, false}).position()), {});
+    QCOMPARE(result.status, spidersolver2::Status::Won);
+    QCOMPARE(result.path.size(), size_t(99));
+    QCOMPARE(result.generated, uint64_t(1110432));
+    QCOMPARE(result.unique, uint64_t(890074));
+    QCOMPARE(result.expanded, uint64_t(71804));
+}
+
+void MobileSpiderTest::hintsNeverRepeat()
+{
+    for (int suits = 1; suits <= 4; ++suits) {
+        for (int number = 1; number <= 100; ++number) {
+            Game game({number, suits, false});
+            QSet<QByteArray> seen;
+            while (const auto move = hint(game.position())) {
+                const auto &position = game.position();
+                const auto key = QByteArrayList(position.columns.begin(), position.columns.end()).join('\0') + '\0' + position.stock;
+                QVERIFY2(!seen.contains(key), qPrintable(QStringLiteral("deal %1, %2 suits").arg(number).arg(suits)));
+                seen.insert(key);
+                QVERIFY(game.play(*move));
+            }
+            // Hints must not give up while cards remain to be dealt.
+            QVERIFY(game.position().won() || game.position().stock.isEmpty());
+        }
+    }
 }
 
 void MobileSpiderTest::legalPlayConservesCards()

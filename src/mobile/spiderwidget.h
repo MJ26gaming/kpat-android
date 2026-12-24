@@ -34,7 +34,9 @@ private:
     void newDeal(int number, int suits, bool faceUp);
     bool confirmReplace();
     void play(Spider::Move move, std::optional<QPointF> drop = {});
-    void positionChanged();
+    // Pass the winning path from the new position when it is already known.
+    void positionChanged(QList<Spider::Move> solution = {});
+    QList<Spider::Move> solutionAfter(Spider::Move move) const;
     void showHint();
     void presentMove(Spider::Move move, const QString &description);
     void findSolution();
@@ -87,6 +89,9 @@ private:
     QFutureWatcher<std::optional<QList<Spider::Move>>> m_solver;
     bool m_searchPending = false;
     bool m_deepSearch = false;
+    // Search for a solution that does not start with the undone move.
+    bool m_findAlternative = false;
+    bool m_undoneMoveNeeded = false;
     bool m_acceptSearchResult = false;
     QList<Spider::Move> m_solution;
 };

@@ -143,19 +143,62 @@ std::optional<Move> Position::preferredMove(int pile, int row) const
     return empty;
 }
 
+// Every suggestion makes progress that no later suggestion reverses, so
+// following hints cannot go in circles.
 std::optional<Move> Position::hint() const
 {
+    const auto foundationMove = [this](int pile) -> std::optional<Move> {
+        if (piles[pile].isEmpty()) {
+            return std::nullopt;
+        }
+        const Move move{pile, int(piles[pile].size()) - 1, Foundation + suit(piles[pile].back())};
+        return canApply(move) ? std::optional{move} : std::nullopt;
+    };
     for (int pile = 0; pile <= Waste; ++pile) {
-        for (int row = movableFrom(pile); row < piles[pile].size(); ++row) {
-            if (auto move = preferredMove(pile, row)) {
-                if (pile == Waste || row > 0 || !piles[move->to].isEmpty() || move->to >= Foundation) {
+        if (pile != Stock) {
+            if (const auto move = foundationMove(pile)) {
+                return move;
+            }
+        }
+    }
+
+    // Reveal a card, or empty a column onto another one.
+    for (int pile = 0; pile < Columns; ++pile) {
+        const int row = movableFrom(pile);
+        const auto move = preferredMove(pile, row);
+        if (move && (row > 0 || !piles[move->to].isEmpty())) {
+            return move;
+        }
+    }
+    if (!piles[Waste].isEmpty()) {
+        if (const auto move = preferredMove(Waste, int(piles[Waste].size()) - 1)) {
+            return move;
+        }
+    }
+
+    // Split a sequence when that frees a card for its foundation.
+    for (int pile = 0; pile < Columns; ++pile) {
+        for (int row = movableFrom(pile) + 1; row < piles[pile].size(); ++row) {
+            const auto freed = piles[pile][row - 1];
+            if (rank(freed) == piles[Foundation + suit(freed)].size() + 1) {
+                if (const auto move = preferredMove(pile, row)) {
                     return move;
                 }
             }
         }
     }
-    const Move draw{Stock, -1, Waste};
-    return canApply(draw) ? std::optional{draw} : std::nullopt;
+
+    // Draw only while some card in the stock or waste could be played.
+    for (const int pile : {Stock, Waste}) {
+        for (const auto card : piles[pile]) {
+            Position drawn = *this;
+            drawn.piles[Waste] = QByteArray(1, expose(card));
+            if (drawn.preferredMove(Waste, 0)) {
+                return Move{Stock, -1, Waste};
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 }

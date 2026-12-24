@@ -2,6 +2,7 @@
 #include "spiderwidget.h"
 #include "spiderboard.h"
 #include "gamebutton.h"
+#include "sessionfile.h"
 #include "spidersolver.h"
 
 #include <QActionGroup>
@@ -122,6 +123,7 @@ SpiderWidget::SpiderWidget(QAction *chooseGame, QString sessionPath, QWidget *pa
             play(m_solution.front());
         }
     });
+    m_step->setObjectName(QStringLiteral("solutionStep"));
 
     auto *stockRow = new QHBoxLayout;
     m_completed = new QLabel(this);
@@ -163,7 +165,13 @@ SpiderWidget::SpiderWidget(QAction *chooseGame, QString sessionPath, QWidget *pa
         const auto before = m_game.position();
         const auto move = m_game.lastMove();
         if (move && m_game.undo()) {
-            positionChanged();
+            // The undone move leads back to a position known to be winnable.
+            QList<Spider::Move> solution;
+            if (before.won() || !m_solution.isEmpty()) {
+                solution = m_solution;
+                solution.prepend(*move);
+            }
+            positionChanged(std::move(solution));
             m_board->animateMove(before, *move, {}, true);
         }
     });
@@ -172,7 +180,7 @@ SpiderWidget::SpiderWidget(QAction *chooseGame, QString sessionPath, QWidget *pa
         const auto before = m_game.position();
         if (m_game.redo()) {
             checkWin();
-            positionChanged();
+            positionChanged(solutionAfter(*m_game.lastMove()));
             m_board->animateMove(before, *m_game.lastMove());
         }
     });
@@ -257,7 +265,6 @@ bool SpiderWidget::confirmReplace()
 void SpiderWidget::play(Spider::Move move, std::optional<QPointF> drop)
 {
     const auto before = m_game.position();
-    const bool solutionStep = !m_solution.isEmpty() && m_solution.front() == move;
     if (!m_game.play(move)) {
         m_message = move.isDeal() ? tr("Fill every column before dealing.") : tr("That sequence cannot move there.");
         refreshStatus();
@@ -265,27 +272,21 @@ void SpiderWidget::play(Spider::Move move, std::optional<QPointF> drop)
     }
     countAttempt();
     checkWin();
-    if (solutionStep) {
-        m_solution.removeFirst();
-        if (m_game.position().won()) {
-            m_solvability = Solvability::Won;
-        }
-        m_message.clear();
-        m_board->resetInteraction();
-        updateClock();
-        refresh();
-        save();
-    } else {
-        positionChanged();
-    }
+    positionChanged(solutionAfter(move));
     m_board->animateMove(before, move, drop);
 }
 
-void SpiderWidget::positionChanged()
+QList<Spider::Move> SpiderWidget::solutionAfter(Spider::Move move) const
+{
+    return !m_solution.isEmpty() && m_solution.front() == move ? m_solution.sliced(1) : QList<Spider::Move>{};
+}
+
+void SpiderWidget::positionChanged(QList<Spider::Move> solution)
 {
     cancelSearch();
-    m_solution.clear();
-    m_solvability = Solvability::Checking;
+    m_solution = std::move(solution);
+    m_undoneMoveNeeded = false;
+    m_solvability = m_solution.isEmpty() ? Solvability::Checking : Solvability::Solvable;
     scheduleSearch();
     m_message.clear();
     m_board->resetInteraction();
@@ -296,9 +297,15 @@ void SpiderWidget::positionChanged()
 
 void SpiderWidget::showHint()
 {
-    if (!m_solution.isEmpty()) {
+    const auto undone = m_game.undoneMove();
+    if (!m_solution.isEmpty() && undone == m_solution.front() && !m_undoneMoveNeeded) {
+        m_findAlternative = true;
+        startSearch();
+        m_message = tr("Looking for another move…");
+        refreshStatus();
+    } else if (!m_solution.isEmpty()) {
         presentMove(m_solution.front(), tr("Solution · %1 steps left").arg(m_solution.size()));
-    } else if (const auto move = Spider::hint(m_game.position())) {
+    } else if (const auto move = Spider::hint(m_game.position(), undone)) {
         presentMove(*move, tr("Hint"));
     } else {
         m_board->resetInteraction();
@@ -351,8 +358,9 @@ void SpiderWidget::startSearch()
     m_searchPending = true;
     m_acceptSearchResult = true;
     m_deepSearch = m_showSolution;
-    m_solver.setFuture(QtConcurrent::run([deep = m_deepSearch](QPromise<std::optional<QList<Spider::Move>>> &promise, Spider::Position position) {
-        auto result = Spider::solve(position, [&promise] { return promise.isCanceled(); }, deep);
+    const auto avoid = m_findAlternative ? m_game.undoneMove() : std::nullopt;
+    m_solver.setFuture(QtConcurrent::run([deep = m_deepSearch, avoid](QPromise<std::optional<QList<Spider::Move>>> &promise, Spider::Position position) {
+        auto result = Spider::solve(position, [&promise] { return promise.isCanceled(); }, deep, avoid);
         if (!promise.isCanceled()) {
             promise.addResult(std::move(result));
         }
@@ -364,11 +372,27 @@ void SpiderWidget::finishSearch()
 {
     m_searchPending = false;
     if (!m_acceptSearchResult || m_solver.isCanceled()) {
+        if (m_findAlternative) {
+            // Requested while an obsolete search was still stopping.
+            startSearch();
+            return;
+        }
         scheduleSearch();
         refresh();
         return;
     }
     const auto result = m_solver.future().result();
+    if (m_findAlternative) {
+        m_findAlternative = false;
+        if (result && !result->isEmpty()) {
+            m_solution = *result;
+        } else {
+            m_undoneMoveNeeded = true;
+        }
+        presentMove(m_solution.front(), tr("Solution · %1 steps left").arg(m_solution.size()));
+        refresh();
+        return;
+    }
     if (result && !result->isEmpty()) {
         m_solution = *result;
         m_solvability = Solvability::Solvable;
@@ -390,6 +414,10 @@ void SpiderWidget::cancelSearch()
 {
     m_solverDelay.stop();
     m_showSolution = false;
+    if (m_findAlternative) {
+        m_findAlternative = false;
+        m_message.clear();
+    }
     m_acceptSearchResult = false;
     if (m_searchPending) {
         m_solver.cancel();
@@ -511,19 +539,25 @@ void SpiderWidget::load()
     if (file.open(QIODevice::ReadOnly) && file.size() <= 4 * 1024 * 1024) {
         const auto session = QJsonDocument::fromJson(file.readAll()).object();
         if (session.value(QStringLiteral("version")).toInt() == 1) {
+            // Statistics remain valid even if the move journal does not replay.
+            m_stats = session.value(QStringLiteral("statistics")).toObject();
             if (auto game = Spider::Game::fromJson(session.value(QStringLiteral("game")).toObject())) {
                 m_game = std::move(*game);
                 m_elapsedMs = std::clamp(session.value(QStringLiteral("elapsedMs")).toInteger(), qint64(0), qint64(1) << 50);
                 m_attemptStarted = session.value(QStringLiteral("started")).toBool();
                 m_winRecorded = session.value(QStringLiteral("won")).toBool();
-                m_stats = session.value(QStringLiteral("statistics")).toObject();
                 m_lastSavedElapsed = m_elapsedMs;
                 return;
             }
         }
     }
-    m_saveError = tr("Saved session unreadable. Saving paused.");
-    m_canSave = false;
+    file.close();
+    if (setAsideSession(m_sessionPath)) {
+        m_message = tr("Saved session was unreadable. Started a new deal.");
+    } else {
+        m_saveError = tr("Saved session unreadable. Saving paused.");
+        m_canSave = false;
+    }
 }
 
 void SpiderWidget::save()

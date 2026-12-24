@@ -36,6 +36,11 @@ if (NOT ANDROID AND BUILD_TESTING)
     target_link_libraries(mobile-klondike-test PRIVATE kpat_games Qt6::Test)
     add_test(NAME kpat-mobile-klondike COMMAND mobile-klondike-test)
 
+    add_executable(mobile-freecell-test ../../autotests/mobile_freecell.cpp)
+    target_include_directories(mobile-freecell-test PRIVATE .)
+    target_link_libraries(mobile-freecell-test PRIVATE kpat_games Qt6::Test)
+    add_test(NAME kpat-mobile-freecell COMMAND mobile-freecell-test)
+
     add_executable(spider-search-test ../../autotests/spidersearch.cpp)
     target_include_directories(spider-search-test PRIVATE ..)
     target_link_libraries(spider-search-test PRIVATE kpat_games Qt6::Test Threads::Threads)

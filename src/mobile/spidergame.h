@@ -87,6 +87,11 @@ public:
     {
         return m_cursor ? std::optional{m_moves[m_cursor - 1]} : std::nullopt;
     }
+    // The move that redo would make.
+    std::optional<Move> undoneMove() const
+    {
+        return canRedo() ? std::optional{m_moves[m_cursor]} : std::nullopt;
+    }
     bool canUndo() const;
     bool canRedo() const;
 
@@ -105,5 +110,6 @@ private:
     int m_cursor = 0;
 };
 
-std::optional<Move> hint(const Position &position);
+// Suggests the avoided move only when there is no other useful one.
+std::optional<Move> hint(const Position &position, std::optional<Move> avoid = {});
 }

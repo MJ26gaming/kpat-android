@@ -2,6 +2,7 @@
 #include "klondikegame.h"
 
 #include <QJsonObject>
+#include <QSet>
 #include <QTest>
 
 using namespace Mobile;
@@ -14,6 +15,8 @@ private Q_SLOTS:
     void numberedDeal();
     void tableauAndFoundations();
     void stockAndResume();
+    void hints();
+    void hintsNeverRepeat();
     void win();
 };
 
@@ -69,6 +72,41 @@ void KlondikeTest::stockAndResume()
     QCOMPARE(loaded->position().piles[Stock], stock);
     QVERIFY(loaded->play({Stock, -1, Waste}));
     QCOMPARE(loaded->position().piles[Waste].toHex(), QByteArray("4a"));
+}
+
+void KlondikeTest::hints()
+{
+    // The six could move sideways forever. The stock holds a playable card.
+    Position position;
+    position.piles[0].append(makeCard(7, Spades)).append(makeCard(6, Hearts));
+    position.piles[1] = QByteArray(1, makeCard(7, Clubs));
+    position.piles[Stock].append(makeCard(1, Clubs, false)).append(makeCard(9, Clubs, false));
+    auto move = position.hint();
+    QVERIFY(move);
+    QCOMPARE(move->from, Stock);
+    QVERIFY(position.apply(*move));
+    move = position.hint();
+    QVERIFY(move && move->from == Stock && position.apply(*move));
+    move = position.hint();
+    QVERIFY(move);
+    QCOMPARE(move->to, Foundation + Clubs);
+    QVERIFY(position.apply(*move));
+    // Only the nine remains, and it has nowhere to go.
+    QVERIFY(!position.hint());
+}
+
+void KlondikeTest::hintsNeverRepeat()
+{
+    for (int number = 1; number <= 200; ++number) {
+        Game game(number);
+        QSet<QByteArray> seen;
+        while (const auto move = game.position().hint()) {
+            const auto key = QByteArrayList(game.position().piles.begin(), game.position().piles.end()).join('\0');
+            QVERIFY2(!seen.contains(key), qPrintable(QStringLiteral("deal %1").arg(number)));
+            seen.insert(key);
+            QVERIFY(game.play(*move));
+        }
+    }
 }
 
 void KlondikeTest::win()

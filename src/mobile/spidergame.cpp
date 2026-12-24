@@ -293,21 +293,32 @@ std::optional<Game> Game::fromJson(const QJsonObject &json)
     return game;
 }
 
-std::optional<Move> hint(const Position &position)
+namespace
+{
+// Each of these moves makes progress that none of the others reverses.
+std::optional<Move> productiveMove(const Position &position, bool allowEmptying = true, std::optional<Move> avoid = {})
 {
     std::optional<Move> best;
     int bestScore = std::numeric_limits<int>::min();
     for (const auto move : position.legalMoves()) {
+        if (avoid && move == *avoid) {
+            continue;
+        }
         int score = -10;
         if (!move.isDeal()) {
             const auto &from = position.columns[move.source];
             const auto &to = position.columns[move.destination];
-            if (to.isEmpty() && move.row == 0) {
-                continue;
-            }
             const bool joins = !to.isEmpty() && follows(from[move.row], to.back());
             const bool exposes = move.row > 0 && !faceUp(from[move.row - 1]);
-            const bool breaks = move.row > position.movableFrom(move.source);
+            const int first = position.movableFrom(move.source);
+            const bool breaks = move.row > first;
+            const bool lengthens = joins && from.size() - move.row + to.size() - position.movableFrom(move.destination) > from.size() - first;
+            const bool empties = allowEmptying && move.row == 0 && !to.isEmpty();
+            // The card below neither reveals nor supports this sequence.
+            const bool unblocks = !breaks && move.row > 0 && rank(from[move.row - 1]) != rank(from[move.row]) + 1;
+            if (!lengthens && !exposes && !empties && !unblocks) {
+                continue;
+            }
             score = (joins ? 12 : 0) + (exposes ? 20 : 0) + (move.row == 0 ? 9 : 0) - (breaks ? 16 : 0) - (to.isEmpty() ? 6 : 0);
             if (joins && from.size() - move.row + to.size() - position.movableFrom(move.destination) == RunLength) {
                 score += 50;
@@ -319,5 +330,87 @@ std::optional<Move> hint(const Position &position)
         }
     }
     return best;
+}
+// Counts hidden cards and rank gaps. No transfer increases it.
+int disorder(const Position &position)
+{
+    int count = 0;
+    for (const auto &column : position.columns) {
+        for (int row = 0; row < column.size(); ++row) {
+            count += !faceUp(column[row]);
+            count += row > 0 && rank(column[row - 1]) != rank(column[row]) + 1;
+        }
+    }
+    return count;
+}
+
+// Following these never repeats a position.
+std::optional<Move> bestHint(const Position &position)
+{
+    const auto move = productiveMove(position);
+    if (position.won() || position.stock.isEmpty()) {
+        return move;
+    }
+
+    // Dealing needs every column filled. Empty a column only on the way to
+    // completing a run, revealing a card or closing a rank gap. Otherwise a
+    // later hint would have to fill it again.
+    // Collecting a run must also leave a card for every column, or the rest
+    // of the stock could never be dealt.
+    int cards = 0;
+    for (const auto &column : position.columns) {
+        cards += int(column.size());
+    }
+    const bool canCollect = cards >= RunLength + ColumnCount;
+    Position ahead = position;
+    const int before = disorder(position);
+    for (auto next = move; canCollect && next && !next->isDeal(); next = productiveMove(ahead)) {
+        ahead.apply(*next);
+        if (ahead.completed.size() > position.completed.size() || disorder(ahead) < before) {
+            return move;
+        }
+    }
+
+    // Once every column is a single sequence, filling the empty ones means
+    // splitting a sequence. Do not suggest joining it again.
+    int mixed = -1;
+    int longest = 0;
+    int empty = -1;
+    for (int column = 0; column < ColumnCount; ++column) {
+        if (position.movableFrom(column) > 0) {
+            mixed = column;
+        }
+        if (position.columns[column].size() > position.columns[longest].size()) {
+            longest = column;
+        }
+        if (position.columns[column].isEmpty()) {
+            empty = column;
+        }
+    }
+    if (mixed >= 0 && canCollect) {
+        const auto join = productiveMove(position, false);
+        if (join && !join->isDeal()) {
+            return join;
+        }
+    }
+    if (empty < 0) {
+        return Move::dealRow();
+    }
+    if (mixed >= 0) {
+        return Move{mixed, position.movableFrom(mixed), empty};
+    }
+    const int last = int(position.columns[longest].size()) - 1;
+    return last > 0 ? std::optional{Move{longest, last, empty}} : std::nullopt;
+}
+}
+
+std::optional<Move> hint(const Position &position, std::optional<Move> avoid)
+{
+    const auto best = bestHint(position);
+    if (!avoid || !(best == avoid)) {
+        return best;
+    }
+    const auto other = productiveMove(position, true, avoid);
+    return other ? other : best;
 }
 }

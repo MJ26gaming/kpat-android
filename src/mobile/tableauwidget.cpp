@@ -2,6 +2,7 @@
 #include "tableauwidget.h"
 #include "cardpainting.h"
 #include "gamebutton.h"
+#include "sessionfile.h"
 
 #include <QAction>
 #include <QDir>
@@ -335,7 +336,11 @@ TableauWidget<Game>::TableauWidget(QAction *chooseGame, QString sessionPath, QWi
         if (loaded) {
             m_game = std::move(*loaded);
         } else {
-            m_canSave = false;
+            file.close();
+            m_canSave = setAsideSession(m_path);
+            if (m_canSave) {
+                m_notice = tr("Saved session was unreadable. Started a new deal.");
+            }
         }
     }
 
@@ -390,7 +395,7 @@ TableauWidget<Game>::TableauWidget(QAction *chooseGame, QString sessionPath, QWi
         if (TableauBoard<Game>::HasStock && move && move->from == Klondike::Stock) {
             m_status->setText(m_status->text() + tr(" · Tap stock"));
         } else if (!move && !m_game.position().won()) {
-            m_status->setText(m_status->text() + tr(" · No move found"));
+            m_status->setText(m_status->text() + tr(" · No useful move found"));
         }
     });
     for (auto *button : {games, fresh, m_undo, m_redo, hint}) {
@@ -404,6 +409,7 @@ template<class Game>
 void TableauWidget<Game>::play(TableauMove move)
 {
     if (m_game.play(move)) {
+        m_notice.clear();
         refresh();
     } else if (!TableauBoard<Game>::HasStock || move.from != Klondike::Stock) {
         m_status->setText(tr("That move is blocked."));
@@ -419,6 +425,7 @@ void TableauWidget<Game>::newDeal(int number)
         return;
     }
     m_game = Game(number);
+    m_notice.clear();
     refresh();
     m_board->animateDeal();
 }
@@ -440,6 +447,9 @@ void TableauWidget<Game>::refresh()
         status += tr(" · Saved session unreadable");
     } else if (!saved) {
         status += tr(" · Could not save");
+    }
+    if (!m_notice.isEmpty()) {
+        status += QLatin1Char('\n') + m_notice;
     }
     m_status->setText(status);
 }

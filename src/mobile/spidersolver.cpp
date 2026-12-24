@@ -65,7 +65,7 @@ struct Candidate {
 };
 }
 
-std::optional<QList<Move>> solve(const Position &start, const std::function<bool()> &canceled, bool deep) try
+std::optional<QList<Move>> solve(const Position &start, const std::function<bool()> &canceled, bool deep, std::optional<Move> avoid) try
 {
     constexpr int beamWidth = 42;
     constexpr int maxDepth = 200;
@@ -78,9 +78,15 @@ std::optional<QList<Move>> solve(const Position &start, const std::function<bool
     timer.start();
     spidersolver2::Options options;
     options.workers = 1;
+    options.narrowWidths = {20, 40, 75};
     options.memoryMiB = 96;
     options.milliseconds = 4000;
     options.retryWidth = deep ? 300 : 0;
+    if (avoid) {
+        using spidersolver2::Step;
+        options.avoid = avoid->isDeal() ? Step{Step::Deal, 0, 0, 0}
+                                        : Step{Step::Transfer, uchar(avoid->source), uchar(avoid->destination), uchar(avoid->row)};
+    }
     const auto result = spidersolver2::search(solverPosition(start), options, canceled);
     if (result.status == spidersolver2::Status::Won) {
         Position replay = start;
@@ -100,7 +106,7 @@ std::optional<QList<Move>> solve(const Position &start, const std::function<bool
         }
         return std::nullopt;
     }
-    if (!deep || result.status != spidersolver2::Status::Unknown) {
+    if (!deep || avoid || result.status != spidersolver2::Status::Unknown) {
         return std::nullopt;
     }
 

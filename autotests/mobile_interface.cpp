@@ -23,6 +23,8 @@ private Q_SLOTS:
     void inputAndResume();
     void interruptSearch();
     void klondikeTouchAndResume();
+    void unreadableSession();
+    void reuseSolution();
 };
 
 void MobileInterfaceTest::buttonFeedback()
@@ -122,11 +124,10 @@ void MobileInterfaceTest::inputAndResume()
     QVERIFY(status->text().contains(QStringLiteral("Moves 1")));
     window->show();
     QVERIFY(QTest::qWaitForWindowExposed(window.get()));
-    QTRY_VERIFY_WITH_TIMEOUT(status->text().contains(QStringLiteral("Solvability unknown"))
-                                 || status->text().contains(QStringLiteral("Solvable")), 7000);
+    QTRY_VERIFY_WITH_TIMEOUT(status->text().contains(QStringLiteral("Solvable")), 7000);
     QTest::mouseClick(undo, Qt::LeftButton);
     QVERIFY(status->text().contains(QStringLiteral("Moves 0")));
-    QVERIFY(status->text().contains(QStringLiteral("Checking solvability")));
+    QVERIFY(status->text().contains(QStringLiteral("Solvable")));
 
     board = window->findChild<SpiderBoard *>();
     auto *stock = window->findChild<QPushButton *>(QStringLiteral("stock"));
@@ -201,5 +202,124 @@ void MobileInterfaceTest::klondikeTouchAndResume()
     auto *status = resumed.findChild<QLabel *>(QStringLiteral("status"));
     QVERIFY(status->text().contains(QStringLiteral("Moves 1")));
 }
+
+void MobileInterfaceTest::unreadableSession()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QAction games(QStringLiteral("Games"));
+    const auto write = [](const QString &path, const QByteArray &data) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
+    };
+    const auto read = [](const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+
+    const auto klondike = directory.filePath(QStringLiteral("klondike.json"));
+    QVERIFY(write(klondike, "{bad"));
+    {
+        KlondikeWidget window(&games, klondike);
+        QVERIFY(window.findChild<QLabel *>(QStringLiteral("status"))->text().contains(QStringLiteral("unreadable")));
+    }
+    QCOMPARE(read(klondike + QStringLiteral(".bad")), QByteArray("{bad"));
+    QVERIFY(Klondike::Game::fromJson(QJsonDocument::fromJson(read(klondike)).object()));
+
+    // The journal is invalid, but the statistics are still good.
+    const auto spider = directory.filePath(QStringLiteral("spider.json"));
+    const QByteArray damaged(R"({"version":1,"game":{},"statistics":{"1-0":{"played":7,"won":3}}})");
+    QVERIFY(write(spider, damaged));
+    {
+        SpiderWidget window(&games, spider);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QVERIFY(window.findChild<QLabel *>(QStringLiteral("status"))->text().contains(QStringLiteral("unreadable")));
+    }
+    QCOMPARE(read(spider + QStringLiteral(".bad")), damaged);
+    const auto session = QJsonDocument::fromJson(read(spider)).object();
+    QVERIFY(Spider::Game::fromJson(session.value(QStringLiteral("game")).toObject()));
+    const auto counts = session.value(QStringLiteral("statistics")).toObject().value(QStringLiteral("1-0")).toObject();
+    QCOMPARE(counts.value(QStringLiteral("played")).toInt(), 7);
+    QCOMPARE(counts.value(QStringLiteral("won")).toInt(), 3);
+}
+
+void MobileInterfaceTest::reuseSolution()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("spider.json"));
+    QFile session(path);
+    QVERIFY(session.open(QIODevice::WriteOnly));
+    const QJsonObject saved{{QStringLiteral("version"), 1}, {QStringLiteral("game"), Spider::Game({24, 1, false}).toJson()}};
+    QVERIFY(session.write(QJsonDocument(saved).toJson()) > 0);
+    session.close();
+
+    QAction games(QStringLiteral("Games"));
+    SpiderWidget window(&games, path);
+    window.resize(360, 780);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto *status = window.findChild<QLabel *>(QStringLiteral("status"));
+    auto *undo = window.findChild<QPushButton *>(QStringLiteral("undo"));
+    auto *redo = window.findChild<QPushButton *>(QStringLiteral("redo"));
+    auto *hint = window.findChild<QPushButton *>(QStringLiteral("hint"));
+    auto *stock = window.findChild<QPushButton *>(QStringLiteral("stock"));
+    auto *step = window.findChild<QAction *>(QStringLiteral("solutionStep"));
+    QVERIFY(status && undo && redo && hint && stock && step);
+    const auto shows = [status](const char *text) { return status->text().contains(QLatin1String(text)); };
+    QTRY_VERIFY_WITH_TIMEOUT(shows("Solvable"), 7000);
+
+    // The event loop does not run between these clicks, so no search can
+    // supply the results.
+    hint->click();
+    const auto first = status->text().section(QStringLiteral("Column"), 1);
+    QVERIFY(shows("Solution") && !first.isEmpty());
+    for (int i = 0; i < 3; ++i) {
+        step->trigger();
+    }
+    for (int i = 0; i < 3; ++i) {
+        undo->click();
+        QVERIFY(shows("Solvable"));
+    }
+    QVERIFY(shows("Moves 0"));
+    redo->click();
+    QVERIFY(shows("Moves 1") && shows("Solvable"));
+
+    // A hint looks for a win that starts with some other move.
+    undo->click();
+    hint->click();
+    QVERIFY(shows("Looking for another move"));
+    QTRY_VERIFY_WITH_TIMEOUT(shows("Solution"), 7000);
+    QVERIFY(status->text().section(QStringLiteral("Column"), 1) != first);
+
+    // Moving on abandons that search.
+    redo->click();
+    undo->click();
+    hint->click();
+    redo->click();
+    QVERIFY(!shows("Looking for another move"));
+
+    // Leaving the solution needs a new search. Undoing that must not
+    // bring back a solution for another position.
+    stock->click();
+    QVERIFY(shows("Checking solvability"));
+    undo->click();
+    QVERIFY(shows("Checking solvability"));
+    QTRY_VERIFY_WITH_TIMEOUT(shows("Solvable"), 7000);
+
+    // The path stays valid through to the win, and back from it.
+    for (int i = 0; i < 230 && step->isEnabled(); ++i) {
+        step->trigger();
+    }
+    QVERIFY(shows("Deal won"));
+    undo->click();
+    QVERIFY(shows("Solvable"));
+    hint->click();
+    QTRY_VERIFY_WITH_TIMEOUT(shows("Solution"), 7000);
+    redo->click();
+    QVERIFY(shows("Deal won"));
+}
+
 QTEST_MAIN(MobileInterfaceTest)
 #include "mobile_interface.moc"
