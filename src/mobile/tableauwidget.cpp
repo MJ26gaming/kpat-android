@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "tableauwidget.h"
-#include "cardpainting.h"
+#include "cardstage.h"
 #include "gamebutton.h"
 #include "sessionfile.h"
 
@@ -63,97 +63,103 @@ public:
 
     void clearHint()
     {
-        m_motion.clear();
-        m_hint.reset();
-        m_pressed = {};
-        m_dragging = false;
-        update();
+        if (m_hint) {
+            m_hint.reset();
+            m_hintTicker.stop();
+            update();
+        }
     }
 
     void showHint(std::optional<TableauMove> move)
     {
-        m_hint = move;
-        update();
+        clearHint();
+        if (move) {
+            m_hint = move;
+            m_hintElapsed = 0;
+            m_hintTicker.start();
+            update();
+        }
+    }
+
+    // Moves the cards to where the game has already put them.
+    void animateChange(bool reverse)
+    {
+        cancelPress();
+        m_layout = boardLayout();
+        auto change = m_stage.difference(m_layout.cards);
+        change.reverse = reverse;
+        change.travel = m_dropped ? Style::Drop : reverse ? Style::Undo : Style::Move;
+        m_dropped = false;
+        m_stage.change(m_layout.cards, change);
     }
 
     void animateDeal()
     {
-        const auto layout = boardLayout();
-        const auto &piles = m_game.position().piles;
-        const auto origin = layout.slotsByPile[Columns];
-        int delay = 0;
+        cancelPress();
+        m_layout = boardLayout();
+        const auto origin = m_layout.slotsByPile[Columns].topLeft();
+        CardStage::Change change;
+        change.reverse = true;
+        int order = 0;
         for (int row = 0; row < 7; ++row) {
             for (int column = 0; column < Columns; ++column) {
-                if (row < piles[column].size()) {
-                    m_motion.add(piles[column][row], origin, layout.tableau[column][row], column, row, delay);
-                    delay += HasStock ? 14 : 9;
+                if (row < m_layout.cards[column].size()) {
+                    change.arrivals.append({{column, row}, {}, origin, order++ * Style::NewDealStagger, Style::NewDealTravel, true});
                 }
             }
         }
-        m_motion.start(250);
+        m_stage.change(m_layout.cards, change);
     }
 
 protected:
     bool event(QEvent *event) override
     {
-        if (event->type() == QEvent::Hide || event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Resize) {
-            m_motion.clear();
-            m_dragging = false;
-            m_pressed = {};
+        if (event->type() == QEvent::Hide || event->type() == QEvent::WindowDeactivate) {
+            cancelPress();
+            m_stage.finish();
+        } else if (event->type() == QEvent::Resize) {
+            cancelPress();
+            const auto previous = m_layout.slotsByPile[0].size();
+            m_layout = boardLayout();
+            if (m_stage.isMoving() && previous == m_layout.slotsByPile[0].size()) {
+                m_stage.change(m_layout.cards, {});
+            } else {
+                m_stage.place(m_layout.cards, m_layout.slotsByPile[0].size());
+            }
         }
         return QWidget::event(event);
     }
 
     void paintEvent(QPaintEvent *event) override
     {
-        const auto layout = boardLayout();
-        const auto &piles = m_game.position().piles;
         QPainter painter(this);
-        painter.fillRect(rect(), QColor("#145139"));
+        painter.setClipRect(event->rect());
+        painter.fillRect(event->rect(), Style::Felt);
         painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(QColor("#80a993"), 1));
         for (int pile = 0; pile < Piles; ++pile) {
-            const auto &cards = piles[pile];
-            const auto slot = layout.slotsByPile[pile];
-            const bool highlighted = m_hint
-                && (pile == m_hint->to || (HasStock && pile == Klondike::Stock && pile == m_hint->from));
-            painter.setPen(QPen(highlighted ? QColor("#f7d37a") : QColor("#80a993"), highlighted ? 2 : 1));
-            painter.setBrush(Qt::NoBrush);
+            const auto &slot = m_layout.slotsByPile[pile];
             painter.drawRoundedRect(slot, 3, 3);
-            if (pile >= Columns) {
-                int top = int(cards.size()) - 1;
-                if (m_dragging && pile == m_pressed.pile) {
-                    --top;
-                }
-                while (top >= 0 && m_motion.hides(pile, top)) {
-                    --top;
-                }
-                if (top >= 0) {
-                    m_cards.paint(painter, slot, cards[top], highlighted || (m_hint && m_hint->from == pile));
-                } else if ((HasStock && pile == Klondike::Stock) || pile >= Foundation) {
-                    const auto symbol = pile < Foundation ? QStringLiteral("↻")
-                                                          : QStringLiteral("♣♦♥♠").mid(pile - Foundation, 1);
-                    painter.drawText(slot, Qt::AlignCenter, symbol);
-                }
-                continue;
-            }
-            for (int row = 0; row < cards.size(); ++row) {
-                if (m_motion.hides(pile, row) || (m_dragging && pile == m_pressed.pile && row >= m_pressed.row)) {
-                    break;
-                }
-                const auto &rect = layout.tableau[pile][row];
-                if (event->rect().intersects(rect.toAlignedRect().adjusted(-2, -2, 2, 2))) {
-                    m_cards.paint(painter, rect, cards[row], m_hint && m_hint->from == pile && row >= m_hint->row);
-                }
+            if ((HasStock && pile == Klondike::Stock) || pile >= Foundation) {
+                painter.drawText(slot, Qt::AlignCenter, pile < Foundation ? QStringLiteral("↻")
+                                                                          : QStringLiteral("♣♦♥♠").mid(pile - Foundation, 1));
             }
         }
-        m_motion.paint(painter, m_cards);
-        if (m_dragging && m_pressed.pile >= 0) {
-            const auto &cards = piles[m_pressed.pile];
-            const auto size = layout.slotsByPile[0].size();
-            QPointF origin = dragOrigin(size);
-            for (int row = m_pressed.row; row < cards.size(); ++row) {
-                m_cards.paint(painter, QRectF(origin, size), cards[row], true);
-                origin.ry() += size.height() * .28;
+        m_stage.paint(painter, [this](QPainter &under) {
+            for (int pile = 0; m_dragging && pile < Piles; ++pile) {
+                if (m_legal[pile]) {
+                    under.setOpacity(pile == m_dropPile ? 1 : .38);
+                    paintHighlight(under, endOf(pile), Style::Destination, pile == m_dropPile ? .8 : 0);
+                }
+            }
+            under.setOpacity(1);
+        });
+        if (m_hint) {
+            const bool draw = HasStock && m_hint->from == Klondike::Stock;
+            const auto source = draw ? m_layout.slotsByPile[m_hint->from] : m_stage.restingRect({m_hint->from, m_hint->row});
+            paintHighlight(painter, source, Style::Source, Style::pulse(m_hintElapsed));
+            if (!draw) {
+                paintHighlight(painter, endOf(m_hint->to), Style::Destination, Style::pulse(m_hintElapsed - Style::PulseOffset));
             }
         }
     }
@@ -164,91 +170,82 @@ protected:
             clearHint();
             m_pressed = hit(event->position());
             m_origin = event->position();
+            m_dropped = false;
+            if (m_pressed.pile >= 0 && !(HasStock && m_pressed.pile == Klondike::Stock)
+                && m_pressed.row >= std::max(0, m_game.position().movableFrom(m_pressed.pile))
+                && m_pressed.row < m_game.position().piles[m_pressed.pile].size()) {
+                m_stage.hold(m_pressed);
+            }
         }
     }
 
     void mouseMoveEvent(QMouseEvent *event) override
     {
-        if (m_pressed.pile >= 0 && m_pressed.row >= m_game.position().movableFrom(m_pressed.pile)
-            && m_pressed.row < m_game.position().piles[m_pressed.pile].size()
-            && (event->position() - m_origin).manhattanLength() >= QGuiApplication::styleHints()->startDragDistance()) {
+        const auto point = event->position();
+        m_stage.drag(point - m_origin);
+        if (!m_dragging && m_stage.isHolding()
+            && (point - m_origin).manhattanLength() >= QGuiApplication::styleHints()->startDragDistance()) {
             m_dragging = true;
-            m_pointer = event->position();
-            update();
+            for (int pile = 0; pile < Piles; ++pile) {
+                m_legal[pile] = m_game.position().canApply({m_pressed.pile, m_pressed.row, pile});
+            }
+        }
+        if (m_dragging) {
+            m_dropPile = hit(point).pile;
+            if (m_dropPile < 0 || !m_legal[m_dropPile]) {
+                // The finger may hold the stack near its edge.
+                const int covered = hit({m_stage.heldRect().center().x(), point.y()}).pile;
+                m_dropPile = covered >= 0 && m_legal[covered] ? covered : m_dropPile;
+            }
         }
     }
 
     void mouseReleaseEvent(QMouseEvent *event) override
     {
-        if (event->button() != Qt::LeftButton) {
+        if (event->button() != Qt::LeftButton || m_pressed.pile < 0) {
             return;
         }
+        mouseMoveEvent(event);
         const auto from = m_pressed;
-        const auto target = hit(event->position());
+        const int destination = m_dropPile;
         const bool dragged = m_dragging;
-        m_dragging = false;
-        clearHint();
-        if (from.pile < 0) {
-            return;
-        }
+        cancelPress();
         if (dragged) {
-            if (target.pile >= 0) {
-                submit({from.pile, from.row, target.pile}, true);
+            if (destination >= 0 && destination != from.pile) {
+                m_dropped = m_game.position().canApply({from.pile, from.row, destination});
+                m_play({from.pile, from.row, destination});
             }
-        } else if (from.pile == target.pile && from.row == target.row) {
+        } else if (hit(event->position()) == from) {
             if (HasStock && from.pile == Klondike::Stock) {
-                submit({Klondike::Stock, -1, Klondike::Waste}, false);
+                m_play({Klondike::Stock, -1, Klondike::Waste});
             } else if (const auto move = m_game.position().preferredMove(from.pile, from.row)) {
-                submit(*move, false);
+                m_play(*move);
+            } else if (from.row >= 0) {
+                m_stage.shake(from);
             }
         }
     }
 
 private:
-    struct Location {
-        int pile = -1;
-        int row = -1;
-    };
-
     struct Layout {
         std::array<QRectF, Piles> slotsByPile;
-        std::array<QList<QRectF>, Columns> tableau;
+        CardStage::Scene cards;
     };
 
-    QPointF dragOrigin(QSizeF size) const
+    void cancelPress()
     {
-        return m_pointer - QPointF(size.width() / 2, size.height() + 12);
+        m_pressed = {};
+        m_dragging = false;
+        m_dropPile = -1;
+        m_stage.release();
+        update();
     }
 
-    void submit(TableauMove move, bool dragged)
+    // The last card of a pile, or its empty slot.
+    QRectF endOf(int pile) const
     {
-        const auto before = boardLayout();
-        const auto &piles = m_game.position().piles;
-        const bool draw = HasStock && move.from == Klondike::Stock;
-        const bool recycle = draw && piles[move.from].isEmpty();
-        const int count = draw ? 1 : int(piles[move.from].size()) - move.row;
-        const int first = recycle ? 0 : int(piles[move.to].size());
-        const int cursor = m_game.moveCount();
-        m_play(move);
-        if (m_game.moveCount() == cursor) {
-            return;
-        }
-        const auto after = boardLayout();
-        const auto size = before.slotsByPile[0].size();
-        if (recycle) {
-            std::swap(move.from, move.to);
-        }
-        const auto &cards = m_game.position().piles[move.to];
-        for (int i = 0; i < count; ++i) {
-            auto from = move.from < Columns ? before.tableau[move.from][move.row + i] : before.slotsByPile[move.from];
-            if (dragged) {
-                from.moveTopLeft(dragOrigin(size) + QPointF(0, i * size.height() * .28));
-            }
-            const auto to = move.to < Columns ? after.tableau[move.to][first + i] : after.slotsByPile[move.to];
-            const int row = first + i;
-            m_motion.add(recycle ? cards.back() : cards[row], from, to, move.to, row);
-        }
-        m_motion.start(dragged ? 140 : 210, dragged);
+        const auto &cards = m_layout.cards[pile];
+        return cards.isEmpty() ? m_layout.slotsByPile[pile] : QRectF(cards.back().point, m_layout.slotsByPile[pile].size());
     }
 
     Layout boardLayout() const
@@ -258,7 +255,9 @@ private:
         const qreal stride = span / Columns;
         const qreal left = (width() - span) / 2;
         const QSizeF card(std::max(qreal(1), stride - 4), stride * 1.32);
-        const auto slot = [left, stride, card](int column, qreal y) { return QRectF({left + column * stride + 2, y}, card); };
+        const auto slot = [this, left, stride, card](int column, qreal y) {
+            return QRectF(m_stage.aligned({left + column * stride + 2, y}), card);
+        };
         if constexpr (HasStock) {
             result.slotsByPile[Klondike::Stock] = slot(0, 4);
             result.slotsByPile[Klondike::Waste] = slot(1, 4);
@@ -280,17 +279,26 @@ private:
             }
             const qreal step = spread > 0 ? std::clamp((height() - top - card.height()) / spread, qreal(0), card.height()) : 0;
             qreal y = top;
+            QList<CardStage::Placed> pile;
             for (const auto value : cards) {
-                result.tableau[column].append(slot(column, y));
+                pile.append({value, slot(column, y).topLeft()});
                 y += step * (faceUp(value) ? .39 : .19);
             }
+            result.cards.append(pile);
+        }
+        for (int pile = Columns; pile < Piles; ++pile) {
+            QList<CardStage::Placed> cards;
+            for (const auto value : m_game.position().piles[pile]) {
+                cards.append({value, result.slotsByPile[pile].topLeft()});
+            }
+            result.cards.append(cards);
         }
         return result;
     }
 
-    Location hit(QPointF point) const
+    Spot hit(QPointF point) const
     {
-        const auto layout = boardLayout();
+        const auto &layout = m_layout;
         for (int pile = 0; pile < Piles; ++pile) {
             auto target = layout.slotsByPile[pile].adjusted(-2, 0, 2, 0);
             if (pile < Columns) {
@@ -302,8 +310,8 @@ private:
             if (pile >= Columns) {
                 return {pile, int(m_game.position().piles[pile].size()) - 1};
             }
-            for (int row = int(layout.tableau[pile].size()) - 1; row >= 0; --row) {
-                if (layout.tableau[pile][row].adjusted(-2, 0, 2, 0).contains(point)) {
+            for (int row = int(layout.cards[pile].size()) - 1; row >= 0; --row) {
+                if (QRectF(layout.cards[pile][row].point, layout.slotsByPile[pile].size()).adjusted(-2, 0, 2, 0).contains(point)) {
                     return {pile, row};
                 }
             }
@@ -312,15 +320,25 @@ private:
         return {};
     }
 
-    CardPainter m_cards;
-    CardMotion m_motion{this};
+    CardStage m_stage{this};
+    Layout m_layout;
     const Game &m_game;
     std::function<void(TableauMove)> m_play;
     std::optional<TableauMove> m_hint;
-    Location m_pressed;
+    qreal m_hintElapsed = 0;
+    FrameTicker m_hintTicker{[this](qreal elapsed) {
+        m_hintElapsed += elapsed;
+        if (m_hintElapsed > (Style::Pulses + 1) * Style::PulsePeriod + Style::PulseOffset) {
+            m_hintTicker.stop();
+        }
+        update();
+    }};
+    std::array<bool, Piles> m_legal{};
+    Spot m_pressed;
     QPointF m_origin;
-    QPointF m_pointer;
+    int m_dropPile = -1;
     bool m_dragging = false;
+    bool m_dropped = false;
 };
 
 template<class Game>
@@ -374,7 +392,7 @@ TableauWidget<Game>::TableauWidget(QAction *chooseGame, QString sessionPath, QWi
     m_status->setObjectName(QStringLiteral("status"));
     m_status->setAlignment(Qt::AlignCenter);
     m_status->setWordWrap(true);
-    m_status->setMinimumHeight(36);
+    m_status->setMinimumHeight(2 * m_status->fontMetrics().lineSpacing() + 4);
     layout->addWidget(m_status);
 
     auto *footer = new QHBoxLayout;
@@ -386,8 +404,8 @@ TableauWidget<Game>::TableauWidget(QAction *chooseGame, QString sessionPath, QWi
     auto *hint = control(tr("Hint"), this);
     connect(games, &QPushButton::clicked, chooseGame, &QAction::trigger);
     connect(fresh, &QPushButton::clicked, this, [this] { newDeal(QRandomGenerator::global()->bounded(1, MaxDeal)); });
-    connect(m_undo, &QPushButton::clicked, this, [this] { if (m_game.undo()) refresh(); });
-    connect(m_redo, &QPushButton::clicked, this, [this] { if (m_game.redo()) refresh(); });
+    connect(m_undo, &QPushButton::clicked, this, [this] { if (m_game.undo()) { refresh(); m_board->animateChange(true); } });
+    connect(m_redo, &QPushButton::clicked, this, [this] { if (m_game.redo()) { refresh(); m_board->animateChange(true); } });
     connect(hint, &QPushButton::clicked, this, [this] {
         const auto move = m_game.position().hint();
         refresh();
@@ -411,6 +429,7 @@ void TableauWidget<Game>::play(TableauMove move)
     if (m_game.play(move)) {
         m_notice.clear();
         refresh();
+        m_board->animateChange(false);
     } else if (!TableauBoard<Game>::HasStock || move.from != Klondike::Stock) {
         m_status->setText(tr("That move is blocked."));
     }

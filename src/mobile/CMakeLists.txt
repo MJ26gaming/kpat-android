@@ -9,9 +9,13 @@ target_compile_features(kpat_games PUBLIC cxx_std_17)
 target_include_directories(kpat_games PRIVATE ..)
 target_link_libraries(kpat_games PUBLIC Qt6::Core PRIVATE Threads::Threads)
 
-add_library(kpat_mobile_widgets STATIC cardpainting.cpp spiderboard.cpp spiderwidget.cpp tableauwidget.cpp)
+add_library(kpat_mobile_widgets STATIC cardpainting.cpp cardstage.cpp frameclock.cpp spiderboard.cpp spiderwidget.cpp tableauwidget.cpp)
 set_target_properties(kpat_mobile_widgets PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(kpat_mobile_widgets PUBLIC kpat_games Qt6::Widgets PRIVATE Qt6::Concurrent)
+if (ANDROID)
+    # Display frame callbacks
+    target_link_libraries(kpat_mobile_widgets PRIVATE android)
+endif()
 
 qt_add_executable(kpat-mobile MANUAL_FINALIZATION main.cpp)
 target_link_libraries(kpat-mobile PRIVATE kpat_mobile_widgets)

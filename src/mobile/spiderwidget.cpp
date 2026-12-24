@@ -32,7 +32,7 @@ namespace
 {
 constexpr int MaxDeal = std::numeric_limits<int>::max();
 
-QPushButton *button(const QString &text, const QString &name, QWidget *parent)
+GameButton *button(const QString &text, const QString &name, QWidget *parent)
 {
     auto *control = new GameButton(text, parent);
     control->setObjectName(name);
@@ -59,9 +59,11 @@ SpiderWidget::SpiderWidget(QAction *chooseGame, QString sessionPath, QWidget *pa
     load();
     auto *layout = new QVBoxLayout(this);
     layout->setSpacing(4);
-    layout->setContentsMargins(6, 6, 6, 6);
+    // The board uses the full width of the screen.
+    layout->setContentsMargins(0, 6, 0, 6);
 
     auto *header = new QHBoxLayout;
+    header->setContentsMargins(6, 0, 6, 0);
     m_heading = new QLabel(this);
     m_heading->setObjectName(QStringLiteral("gameHeading"));
     header->addWidget(m_heading, 1);
@@ -125,18 +127,14 @@ SpiderWidget::SpiderWidget(QAction *chooseGame, QString sessionPath, QWidget *pa
     });
     m_step->setObjectName(QStringLiteral("solutionStep"));
 
-    auto *stockRow = new QHBoxLayout;
     m_completed = new QLabel(this);
     m_completed->setObjectName(QStringLiteral("completed"));
-    stockRow->addWidget(m_completed, 1);
     m_stock = button({}, QStringLiteral("stock"), this);
     connect(m_stock, &QPushButton::clicked, this, [this] { play(Spider::Move::dealRow()); });
-    stockRow->addWidget(m_stock);
-    layout->addLayout(stockRow);
-
-    m_board = new SpiderBoard(m_game, this);
+    m_board = new SpiderBoard(m_game, m_completed, m_stock, this);
     layout->addWidget(m_board, 1);
     connect(m_board, &SpiderBoard::moveRequested, this, &SpiderWidget::play);
+    connect(m_board, &SpiderBoard::touched, this, &SpiderWidget::clearHint);
     connect(m_board, &SpiderBoard::invalidDestination, this, [this] {
         m_message = tr("That sequence cannot move there.");
         refreshStatus();
@@ -146,11 +144,13 @@ SpiderWidget::SpiderWidget(QAction *chooseGame, QString sessionPath, QWidget *pa
     m_status->setObjectName(QStringLiteral("status"));
     m_status->setAlignment(Qt::AlignCenter);
     m_status->setWordWrap(true);
-    m_status->setMinimumHeight(36);
+    // Room for a hint, so that the board does not move when one appears.
+    m_status->setMinimumHeight(2 * m_status->fontMetrics().lineSpacing() + 4);
     layout->addWidget(m_status);
 
     auto *controls = new QHBoxLayout;
     controls->setSpacing(3);
+    controls->setContentsMargins(6, 0, 6, 0);
     auto *games = button(chooseGame->text(), QStringLiteral("games"), this);
     connect(games, &QPushButton::clicked, chooseGame, &QAction::trigger);
     auto *newButton = button(tr("New"), QStringLiteral("newDeal"), this);
@@ -172,7 +172,7 @@ SpiderWidget::SpiderWidget(QAction *chooseGame, QString sessionPath, QWidget *pa
                 solution.prepend(*move);
             }
             positionChanged(std::move(solution));
-            m_board->animateMove(before, *move, {}, true);
+            m_board->animateMove(before, *move, SpiderBoard::Direction::Undo);
         }
     });
     m_redo = button(tr("Redo"), QStringLiteral("redo"), this);
@@ -181,12 +181,12 @@ SpiderWidget::SpiderWidget(QAction *chooseGame, QString sessionPath, QWidget *pa
         if (m_game.redo()) {
             checkWin();
             positionChanged(solutionAfter(*m_game.lastMove()));
-            m_board->animateMove(before, *m_game.lastMove());
+            m_board->animateMove(before, *m_game.lastMove(), SpiderBoard::Direction::Redo);
         }
     });
     m_hint = button(tr("Hint"), QStringLiteral("hint"), this);
     connect(m_hint, &QPushButton::clicked, this, &SpiderWidget::showHint);
-    for (auto *control : {games, newButton, m_undo, m_redo, m_hint}) {
+    for (QPushButton *control : std::initializer_list<QPushButton *>{games, newButton, m_undo, m_redo, m_hint}) {
         controls->addWidget(control, 1);
     }
     layout->addLayout(controls);
@@ -262,7 +262,7 @@ bool SpiderWidget::confirmReplace()
                                  QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes;
 }
 
-void SpiderWidget::play(Spider::Move move, std::optional<QPointF> drop)
+void SpiderWidget::play(Spider::Move move)
 {
     const auto before = m_game.position();
     if (!m_game.play(move)) {
@@ -273,7 +273,7 @@ void SpiderWidget::play(Spider::Move move, std::optional<QPointF> drop)
     countAttempt();
     checkWin();
     positionChanged(solutionAfter(move));
-    m_board->animateMove(before, move, drop);
+    m_board->animateMove(before, move);
 }
 
 QList<Spider::Move> SpiderWidget::solutionAfter(Spider::Move move) const
@@ -290,13 +290,25 @@ void SpiderWidget::positionChanged(QList<Spider::Move> solution)
     scheduleSearch();
     m_message.clear();
     m_board->resetInteraction();
+    m_stock->setHinted(false);
     updateClock();
     refresh();
     save();
 }
 
+void SpiderWidget::clearHint()
+{
+    if (m_board->shownHint()) {
+        m_board->clearHint();
+        m_stock->setHinted(false);
+        m_message.clear();
+        refreshStatus();
+    }
+}
+
 void SpiderWidget::showHint()
 {
+    clearHint();
     const auto undone = m_game.undoneMove();
     if (!m_solution.isEmpty() && undone == m_solution.front() && !m_undoneMoveNeeded) {
         m_findAlternative = true;
@@ -316,7 +328,12 @@ void SpiderWidget::showHint()
 
 void SpiderWidget::presentMove(Spider::Move move, const QString &description)
 {
+    if (!m_game.position().canApply(move)) {
+        return;
+    }
     m_board->showHint(move);
+    // The stock itself is the hint for a deal.
+    m_stock->setHinted(move.isDeal());
     m_message = move.isDeal() ? tr("%1 · Deal a row").arg(description)
                               : tr("%1 · Column %2 → %3").arg(description).arg(move.source + 1).arg(move.destination + 1);
     refreshStatus();

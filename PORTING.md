@@ -189,3 +189,37 @@ interaction interrupts motion without changing the move journal.
   identical before and after, with zero differing pixels. Both original
   game journals matched byte for byte. The saved Spider deal was already
   won, so the moving-card checks were performed on Linux.
+
+## Card motion and hints, 24 December 2026
+
+Qt's animation timer ticks every 16 ms whatever the display does. On the
+S24's 120 Hz screen this gave uneven steps of 8, 16 and 24 ms. Any touch
+or button also ended a running animation at once.
+
+- `src/mobile/frameclock.*` calls back once per display refresh, from
+  Android's Choreographer or a timer at the screen's refresh rate elsewhere.
+- `src/mobile/cardstage.*` holds where the cards of a board are drawn. The
+  game applies a move first. The stage then takes the cards from where they
+  are visible, even in mid-flight, to where they belong. It never changes
+  the game. A new variant supplies its layout, and `difference()` finds the
+  moves if no card occurs twice.
+- `src/mobile/motionstyle.h` has all durations, easing, spacing and
+  highlight settings.
+- Hints outline the source and destination, or the stock button for a deal.
+  No card moves. A touch, another hint or any move clears them.
+
+SurfaceFlinger's intervals between presented frames on the S24 at 120 Hz.
+Both builds used `-O3`. The figures are single runs.
+
+| Test | Frames 8 ms apart, before | After |
+| --- | ---: | ---: |
+| Undo and redo a dealt row | 25% | 98% |
+| Rapid undo and redo | 82% | 99% |
+| Undo and redo a long stack | not measured | 96% |
+| Undo and redo a completed run | not measured | 98% |
+| Drags while the solver may run, four suits | not measured | 98–99% |
+| Klondike stock taps, FreeCell drags | not measured | 97% |
+
+The interface test plays a whole deal forward and back with interruptions.
+It checks that the first frame of a move from rest equals the previous
+picture, and that partial repaints leave nothing behind.

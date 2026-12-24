@@ -15,6 +15,7 @@ class QPushButton;
 
 namespace Mobile
 {
+class GameButton;
 class SpiderBoard;
 
 class SpiderWidget final : public QWidget
@@ -33,11 +34,12 @@ protected:
 private:
     void newDeal(int number, int suits, bool faceUp);
     bool confirmReplace();
-    void play(Spider::Move move, std::optional<QPointF> drop = {});
+    void play(Spider::Move move);
     // Pass the winning path from the new position when it is already known.
     void positionChanged(QList<Spider::Move> solution = {});
     QList<Spider::Move> solutionAfter(Spider::Move move) const;
     void showHint();
+    void clearHint();
     void presentMove(Spider::Move move, const QString &description);
     void findSolution();
     void finishSearch();
@@ -63,7 +65,7 @@ private:
     QLabel *m_heading;
     QLabel *m_completed;
     QLabel *m_status;
-    QPushButton *m_stock;
+    GameButton *m_stock;
     QPushButton *m_undo;
     QPushButton *m_redo;
     QPushButton *m_hint;

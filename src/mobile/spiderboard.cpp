@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "spiderboard.h"
-#include "cardpainting.h"
 
 #include <QGuiApplication>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPushButton>
 #include <QStyleHints>
 #include <QTouchEvent>
+#include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
 
@@ -14,134 +17,162 @@ namespace Mobile
 {
 namespace
 {
-const QColor Felt("#145139");
-const QColor Highlight("#f7d37a");
-constexpr qreal DragSpacing = .34;
-
+constexpr qreal Gap = 2;
+constexpr qreal Margin = 3;
+constexpr int FooterSpacing = 4;
 }
 
-SpiderBoard::SpiderBoard(const Spider::Game &game, QWidget *parent)
+SpiderBoard::SpiderBoard(const Spider::Game &game, QLabel *completed, QPushButton *stock, QWidget *parent)
     : QWidget(parent)
     , m_game(game)
+    , m_completed(completed)
+    , m_stock(stock)
+    , m_hintTicker([this](qreal elapsed) {
+        m_hintElapsed += elapsed;
+        if (m_hintElapsed > Style::Pulses * Style::PulsePeriod + Style::PulsePeriod + Style::PulseOffset) {
+            m_hintTicker.stop();
+        }
+        update();
+    })
 {
     setObjectName(QStringLiteral("spiderBoard"));
     setAttribute(Qt::WA_AcceptTouchEvents);
     setAccessibleName(tr("Spider tableau"));
-    setMinimumHeight(120);
     setAttribute(Qt::WA_OpaquePaintEvent);
-    m_wiggleAnimation.setDuration(260);
-    m_wiggleAnimation.setKeyValues({{0.0, 0.0}, {0.17, -5.0}, {0.35, 5.0}, {0.55, -3.0}, {0.75, 3.0}, {1.0, 0.0}});
-    connect(&m_wiggleAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
-        m_wiggleOffset = value.toReal();
-        update();
-    });
+
+    // These are children of the board so that cards pass beneath them.
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->addStretch(1);
+    auto *footer = new QHBoxLayout;
+    footer->setContentsMargins(6, 0, 6, 0);
+    m_completed->setAttribute(Qt::WA_TransparentForMouseEvents);
+    footer->addWidget(m_completed, 1);
+    footer->addWidget(m_stock);
+    layout->addLayout(footer);
+    setMinimumHeight(120 + FooterSpacing + m_stock->minimumHeight());
+}
+
+qreal SpiderBoard::tableauHeight() const
+{
+    return height() - FooterSpacing - std::max(m_stock->sizeHint().height(), m_stock->minimumHeight());
 }
 
 SpiderBoard::Layout SpiderBoard::layoutCards(const Spider::Position &position) const
 {
     Layout layout;
-    constexpr qreal gap = 2;
-    constexpr qreal margin = 4;
-    const qreal total = std::max(qreal(Spider::ColumnCount * 4), std::min(qreal(width()) - 2 * margin, height() * 2.55));
+    const qreal space = tableauHeight();
+    const qreal total = std::max(qreal(Spider::ColumnCount * 4), std::min(qreal(width()) - 2 * Margin, space * 2.55));
     const qreal stride = total / Spider::ColumnCount;
     const qreal left = (width() - total) / 2;
-    const qreal cardWidth = stride - gap;
+    const qreal cardWidth = stride - Gap;
     const qreal cardHeight = cardWidth * 1.44;
     layout.cardSize = {cardWidth, cardHeight};
 
     for (int column = 0; column < Spider::ColumnCount; ++column) {
         const auto &cards = position.columns[column];
         const qreal columnLeft = left + column * stride;
-        const qreal x = columnLeft + gap / 2;
         layout.targets[column] = {columnLeft, 0, stride, qreal(height())};
-        qreal spread = 0;
+        qreal down = 0;
+        qreal up = 0;
         for (int row = 0; row + 1 < cards.size(); ++row) {
-            spread += Spider::faceUp(cards[row]) ? .44 : .23;
+            (Spider::faceUp(cards[row]) ? up : down) += 1;
         }
-        const qreal available = std::max(qreal(0), height() - 2 * margin - cardHeight);
-        const qreal step = spread > 0 ? std::min(cardHeight, available / spread) : 0;
-        qreal y = margin;
+        // Face-down cards give way first, so that ranks stay readable.
+        const qreal available = std::max<qreal>(0, space - 2 * Margin - cardHeight) / cardHeight;
+        const qreal downStrip = down > 0 ? std::clamp((available - up * Style::FaceUpStrip) / down, Style::TightFaceDownStrip, Style::FaceDownStrip) : 0;
+        const qreal spread = down * downStrip + up * Style::FaceUpStrip;
+        const qreal step = spread > available ? cardHeight * available / spread : cardHeight;
+        QPointF point(columnLeft + Gap / 2, Margin);
+        QList<CardStage::Placed> pile;
         for (auto card : cards) {
-            layout.cards[column].append(QRectF(x, y, cardWidth, cardHeight));
-            y += step * (Spider::faceUp(card) ? .44 : .23);
+            pile.append({card, m_stage.aligned(point)});
+            point.ry() += step * (Spider::faceUp(card) ? Style::FaceUpStrip : downStrip);
         }
+        layout.cards.append(pile);
     }
     return layout;
+}
+
+QPointF SpiderBoard::centeredOn(const QWidget *widget) const
+{
+    const auto size = m_layout.cardSize;
+    const auto center = QRectF(widget->geometry()).center();
+    // The label is wide. Runs collect at its beginning, next to the count.
+    const qreal x = widget == m_completed ? widget->x() + size.width() : center.x();
+    return {x - size.width() / 2, center.y() - size.height() / 2};
+}
+
+void SpiderBoard::relayout()
+{
+    cancelPress();
+    const auto previous = m_layout.cardSize;
+    m_layout = layoutCards(m_game.position());
+    if (m_stage.isMoving() && previous == m_layout.cardSize) {
+        m_stage.change(m_layout.cards, {});
+    } else {
+        m_stage.place(m_layout.cards, m_layout.cardSize);
+    }
+}
+
+QRectF SpiderBoard::cardRect(int column, int row) const
+{
+    return QRectF(m_layout.cards[column][row].point, m_layout.cardSize);
 }
 
 void SpiderBoard::paintEvent(QPaintEvent *event)
 {
     QPainter painter(this);
-    painter.fillRect(rect(), Felt);
+    painter.setClipRect(event->rect());
+    painter.fillRect(event->rect(), Style::Felt);
     painter.setRenderHint(QPainter::Antialiasing);
-    const auto &position = m_game.position();
-    const auto layout = layoutCards(position);
-    const auto target = m_dragging ? locate(m_pointer).column : -1;
-
-    for (int column = 0; column < Spider::ColumnCount; ++column) {
-        if (!event->rect().intersects(layout.targets[column].toAlignedRect().adjusted(-6, 0, 6, 0))) {
-            continue;
-        }
-        const bool destination = m_hint && m_hint->destination == column;
-        const bool legalDrop = target == column && position.canApply({m_pressed.column, m_pressed.row, target});
-        if (destination || legalDrop) {
-            painter.fillRect(layout.targets[column].adjusted(1, 1, -1, -1), QColor(255, 236, 170, 45));
-        }
-
-        painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(destination || legalDrop ? Highlight : QColor("#5f8d76"), 1));
-        painter.drawRoundedRect(QRectF(layout.targets[column].left() + 1, 4, layout.cardSize.width(), layout.cardSize.height()), 3, 3);
-
-        const auto &cards = position.columns[column];
-        for (int row = 0; row < cards.size(); ++row) {
-            if (m_dragging && column == m_pressed.column && row >= m_pressed.row) {
-                break;
-            }
-            if (m_motion.hides(column, row)) {
-                break;
-            }
-            const bool hinted = m_hint && column == m_hint->source && row >= m_hint->row;
-            const bool blocked = column == m_blocker.column && row >= m_blocker.row;
-            auto rect = layout.cards[column][row];
-            if (column == m_wiggle.column && row >= m_wiggle.row) {
-                rect.translate(m_wiggleOffset, 0);
-            }
-            if (event->rect().intersects(rect.toAlignedRect().adjusted(-2, -2, 2, 2))) {
-                m_cards.paint(painter, rect, cards[row], hinted, blocked);
-            }
-        }
+    painter.setPen(QPen(Style::Slot, 1));
+    for (const auto &target : m_layout.targets) {
+        painter.drawRoundedRect(QRectF(m_stage.aligned({target.left() + Gap / 2, Margin}), m_layout.cardSize), 3, 3);
     }
-    m_motion.paint(painter, m_cards);
     if (m_dragging) {
-        const auto &cards = position.columns[m_pressed.column];
-        const int count = int(cards.size()) - m_pressed.row;
-        QPointF origin = dragOrigin(layout, count);
-        for (int row = 0; row < count; ++row) {
-            m_cards.paint(painter, QRectF(origin, layout.cardSize), cards[m_pressed.row + row], true);
-            origin.ry() += layout.cardSize.height() * DragSpacing;
-        }
+        // Beneath the dragged cards, but above the stationary ones.
+        m_stage.paint(painter, [this](QPainter &under) {
+            for (int column = 0; column < Spider::ColumnCount; ++column) {
+                if (m_legal[column]) {
+                    const int last = int(m_layout.cards[column].size()) - 1;
+                    const auto rect = last < 0 ? QRectF(m_stage.aligned({m_layout.targets[column].left() + Gap / 2, Margin}), m_layout.cardSize)
+                                               : cardRect(column, last);
+                    under.setOpacity(column == m_dropColumn ? 1 : .38);
+                    paintHighlight(under, rect, Style::Destination, column == m_dropColumn ? .8 : 0);
+                }
+            }
+            under.setOpacity(1);
+        });
+    } else {
+        m_stage.paint(painter);
     }
+    paintHint(painter);
 }
 
-QPointF SpiderBoard::dragOrigin(const Layout &layout, int count) const
+void SpiderBoard::paintHint(QPainter &painter)
 {
-    const auto size = layout.cardSize;
-    const qreal x = std::clamp(m_pointer.x() - size.width() / 2, 0.0, std::max(0.0, width() - size.width()));
-    const qreal y = std::max(0.0, m_pointer.y() - size.height() * (1 + (count - 1) * DragSpacing) - 18);
-    return {x, y};
+    if (!m_hint || m_hint->isDeal()) {
+        return;
+    }
+    paintHighlight(painter, m_stage.restingRect({m_hint->source, m_hint->row}), Style::Source, Style::pulse(m_hintElapsed));
+    const int column = m_hint->destination;
+    const int last = int(m_layout.cards[column].size()) - 1;
+    const auto rect = last < 0 ? QRectF(m_stage.aligned({m_layout.targets[column].left() + Gap / 2, Margin}), m_layout.cardSize)
+                               : cardRect(column, last);
+    paintHighlight(painter, rect, Style::Destination, Style::pulse(m_hintElapsed - Style::PulseOffset));
 }
 
-SpiderBoard::Location SpiderBoard::locate(QPointF point) const
+Spot SpiderBoard::locate(QPointF point) const
 {
-    const auto layout = layoutCards(m_game.position());
     for (int column = 0; column < Spider::ColumnCount; ++column) {
-        if (!layout.targets[column].contains(point)) {
+        if (!m_layout.targets[column].contains(point)) {
             continue;
         }
-        const auto &rects = layout.cards[column];
-        for (int row = int(rects.size()) - 1; row >= 0; --row) {
+        for (int row = int(m_layout.cards[column].size()) - 1; row >= 0; --row) {
             // The full column width is available even over the narrow gap.
-            if (point.y() >= rects[row].top() && point.y() <= rects[row].bottom()) {
+            const auto rect = cardRect(column, row);
+            if (point.y() >= rect.top() && point.y() <= rect.bottom()) {
                 return {column, row};
             }
         }
@@ -150,22 +181,37 @@ SpiderBoard::Location SpiderBoard::locate(QPointF point) const
     return {};
 }
 
-bool SpiderBoard::selectable(Location location) const
+bool SpiderBoard::selectable(Spot spot) const
 {
-    return location.column >= 0 && location.row >= m_game.position().movableFrom(location.column)
-        && location.row < m_game.position().columns[location.column].size();
+    return spot.pile >= 0 && spot.row >= m_game.position().movableFrom(spot.pile)
+        && spot.row < m_game.position().columns[spot.pile].size();
+}
+
+int SpiderBoard::dropColumn(QPointF point) const
+{
+    const int column = locate(point).pile;
+    if (column >= 0 && m_legal[column]) {
+        return column;
+    }
+    // The finger may hold the stack near its edge.
+    const auto held = m_stage.heldRect();
+    const int covered = locate({held.center().x(), point.y()}).pile;
+    return covered >= 0 && m_legal[covered] ? covered : column;
 }
 
 void SpiderBoard::press(QPointF point)
 {
-    m_motion.clear();
-    clearFeedback();
-    m_hint.reset();
+    Q_EMIT touched();
+    clearHint();
+    m_stage.setDimmed({});
     m_pressed = locate(point);
     m_pressPoint = point;
     m_pointer = point;
     m_pressActive = true;
-    update();
+    m_dropped = false;
+    if (selectable(m_pressed)) {
+        m_stage.hold(m_pressed);
+    }
 }
 
 void SpiderBoard::move(QPointF point)
@@ -174,11 +220,17 @@ void SpiderBoard::move(QPointF point)
         return;
     }
     m_pointer = point;
-    if (!m_dragging && (point - m_pressPoint).manhattanLength() >= QGuiApplication::styleHints()->startDragDistance()) {
-        m_dragging = selectable(m_pressed);
+    // The cards follow from the first movement on, but it may still be a tap.
+    m_stage.drag(point - m_pressPoint);
+    if (!m_dragging && m_stage.isHolding()
+        && (point - m_pressPoint).manhattanLength() >= QGuiApplication::styleHints()->startDragDistance()) {
+        m_dragging = true;
+        for (int column = 0; column < Spider::ColumnCount; ++column) {
+            m_legal[column] = m_game.position().canApply({m_pressed.pile, m_pressed.row, column});
+        }
     }
     if (m_dragging) {
-        update();
+        m_dropColumn = dropColumn(point);
     }
 }
 
@@ -187,64 +239,42 @@ void SpiderBoard::release(QPointF point)
     if (!m_pressActive) {
         return;
     }
+    move(point);
     const auto from = m_pressed;
-    const auto to = locate(point);
+    const int destination = m_dropColumn;
     const bool dragging = m_dragging;
+    const bool tapped = !dragging && (point - m_pressPoint).manhattanLength() < QGuiApplication::styleHints()->startDragDistance();
+    // The cards start back to their place, unless a move sends them on.
     cancelPress();
 
     if (dragging) {
-        requestMove(from, to.column);
-    } else if (from == to && (point - m_pressPoint).manhattanLength() < QGuiApplication::styleHints()->startDragDistance()) {
-        tap(to);
+        const Spider::Move action{from.pile, from.row, destination};
+        if (m_game.position().canApply(action)) {
+            m_dropped = true;
+            Q_EMIT moveRequested(action);
+        } else if (destination >= 0 && destination != from.pile) {
+            Q_EMIT invalidDestination();
+        }
+    } else if (tapped) {
+        tap(from);
     }
-    update();
 }
 
-void SpiderBoard::tap(Location location)
+void SpiderBoard::tap(Spot spot)
 {
-    if (location.row < 0 || !Spider::faceUp(m_game.position().columns[location.column][location.row]) || m_game.position().won()) {
+    const auto &position = m_game.position();
+    if (spot.row < 0 || !Spider::faceUp(position.columns[spot.pile][spot.row]) || position.won()) {
         return;
     }
 
-    const auto &position = m_game.position();
-    const int blocker = position.sequenceBlocker(location.column, location.row);
+    const int blocker = position.sequenceBlocker(spot.pile, spot.row);
     if (blocker >= 0) {
-        m_blocker = {location.column, blocker};
-    } else if (auto action = position.preferredMove(location.column, location.row)) {
-        Q_EMIT moveRequested(*action, std::nullopt);
+        m_stage.setDimmed({spot.pile, blocker});
+    } else if (auto action = position.preferredMove(spot.pile, spot.row)) {
+        Q_EMIT moveRequested(*action);
     } else {
-        m_wiggle = location;
-        m_wiggleAnimation.start();
+        m_stage.shake(spot);
     }
-}
-
-void SpiderBoard::clearFeedback()
-{
-    m_wiggleAnimation.stop();
-    m_wiggleOffset = 0;
-    m_wiggle = {};
-    m_blocker = {};
-}
-
-void SpiderBoard::requestMove(Location from, int destination)
-{
-    const Spider::Move action{from.column, from.row, destination};
-    const auto &position = m_game.position();
-    const auto layout = layoutCards(position);
-    const auto &cards = position.columns[from.column];
-    QPointF origin = dragOrigin(layout, cards.size() - from.row);
-    if (position.canApply(action)) {
-        Q_EMIT moveRequested(action, origin);
-        return;
-    }
-    if (destination >= 0 && destination != from.column) {
-        Q_EMIT invalidDestination();
-    }
-    for (int row = from.row; row < cards.size(); ++row) {
-        m_motion.add(cards[row], QRectF(origin, layout.cardSize), layout.cards[from.column][row], from.column, row);
-        origin.ry() += layout.cardSize.height() * DragSpacing;
-    }
-    m_motion.start(150, true);
 }
 
 void SpiderBoard::cancelPress()
@@ -252,37 +282,41 @@ void SpiderBoard::cancelPress()
     m_pressed = {};
     m_pressActive = false;
     m_dragging = false;
+    m_dropColumn = -1;
+    m_stage.release();
     update();
 }
 
 void SpiderBoard::resetInteraction()
 {
     cancelPress();
-    m_motion.clear();
-    clearFeedback();
-    m_hint.reset();
+    m_stage.setDimmed({});
+    clearHint();
 }
 
-QRectF SpiderBoard::stockOrigin(const Layout &layout) const
+void SpiderBoard::animateMove(const Spider::Position &before, Spider::Move move, Direction direction)
 {
-    const auto right = layout.targets.back().right();
-    return QRectF(QPointF(right - layout.cardSize.width(), -layout.cardSize.height() / 2), layout.cardSize);
-}
+    const bool undo = direction == Direction::Undo;
+    // The game's positions on both sides of the move, in playing order.
+    const auto &earlier = undo ? m_game.position() : before;
+    const auto &later = undo ? before : m_game.position();
+    m_layout = layoutCards(m_game.position());
+    const auto stock = centeredOn(m_stock);
+    const auto runs = centeredOn(m_completed);
 
-void SpiderBoard::animateMove(const Spider::Position &other, Spider::Move move, std::optional<QPointF> drop, bool reverse)
-{
-    m_motion.clear();
-    const auto &before = reverse ? m_game.position() : other;
-    const auto &after = reverse ? other : m_game.position();
-    const auto source = layoutCards(before);
-    const auto final = layoutCards(after);
-    auto placement = before;
+    CardStage::Change change;
+    change.reverse = direction != Direction::Play;
+    change.travel = m_dropped ? Style::Drop : change.reverse ? Style::Undo : Style::Move;
+    m_dropped = false;
+
+    // Where everything lies before a complete run is taken away.
+    auto placement = earlier;
     if (move.isDeal()) {
         for (int column = 0; column < Spider::ColumnCount; ++column) {
-            placement.columns[column].append(Spider::Card(before.stock[column] | 64));
+            placement.columns[column].append(Spider::Card(earlier.stock[column] | 64));
         }
     } else {
-        placement.columns[move.destination].append(before.columns[move.source].sliced(move.row));
+        placement.columns[move.destination].append(earlier.columns[move.source].sliced(move.row));
     }
     const auto intermediate = layoutCards(placement);
 
@@ -290,54 +324,79 @@ void SpiderBoard::animateMove(const Spider::Position &other, Spider::Move move, 
         if (!move.isDeal() && column != move.destination) {
             continue;
         }
-        const int first = int(before.columns[column].size());
-        const int delay = move.isDeal() ? (reverse ? 9 - column : column) * 19 : 0;
-        // Keep the rest of a completed run visible until its last card arrives.
-        if (!reverse) {
-            for (int row = after.columns[column].size(); row < first; ++row) {
-                const auto &rect = source.cards[column][row];
-                m_motion.add(before.columns[column][row], rect, rect, column, row, delay, true);
-            }
-        }
-        for (int row = first; row < placement.columns[column].size(); ++row) {
-            const bool collected = row >= after.columns[column].size();
-            const int sourceRow = move.row + row - first;
-            auto from = move.isDeal() ? stockOrigin(source) : source.cards[move.source][sourceRow];
-            if (drop) {
-                from.moveTopLeft(*drop + QPointF(0, (row - first) * source.cardSize.height() * DragSpacing));
-            }
-            const auto target = collected ? intermediate.cards[column][row] : final.cards[column][row];
+        const int first = int(earlier.columns[column].size());
+        const int remaining = int(later.columns[column].size());
+        const int count = int(placement.columns[column].size());
+        const qreal dealDelay = undo ? (Spider::ColumnCount - 1 - column) * Style::UndoDealStagger : column * Style::DealStagger;
+        for (int row = std::min(first, remaining); row < count; ++row) {
+            const Spot spot{column, row};
             const auto card = placement.columns[column][row];
-            if (reverse) {
-                m_motion.add(card, target, from, move.source, sourceRow, delay, move.isDeal());
+            const bool collected = row >= remaining;
+            const bool moved = row >= first;
+            const Spot origin = moved && !move.isDeal() ? Spot{move.source, move.row + row - first} : spot;
+            if (undo) {
+                const qreal delay = (row - remaining) * Style::CollectStagger;
+                if (moved && move.isDeal()) {
+                    change.departures.append({spot, spot, card, m_stage.visiblePoint(spot).value_or(stock), stock, dealDelay, Style::DealTravel, {}, 0});
+                } else if (collected) {
+                    change.arrivals.append({origin, spot, runs, delay, Style::CollectTravel});
+                } else if (moved) {
+                    change.arrivals.append({origin, spot, runs});
+                }
+            } else if (collected) {
+                // The ace lies on top and leaves first.
+                CardStage::Departure departure{origin, spot, card, intermediate.cards[column][row].point, runs,
+                                               (count - 1 - row) * Style::CollectStagger, Style::CollectTravel, {}, 0};
+                if (moved && move.isDeal()) {
+                    departure.origin = stock;
+                    departure.originDelay = dealDelay;
+                }
+                change.departures.append(departure);
+            } else if (move.isDeal()) {
+                change.arrivals.append({spot, spot, stock, dealDelay, Style::DealTravel, true});
             } else {
-                m_motion.add(card, from, target, column, row, delay, collected);
+                change.arrivals.append({spot, origin, runs});
             }
         }
     }
-    m_motion.start(drop ? 140 : move.isDeal() ? 250 : 215, drop.has_value());
+    m_stage.change(m_layout.cards, change);
 }
 
 void SpiderBoard::animateDeal()
 {
-    m_motion.clear();
-    const auto &position = m_game.position();
-    const auto layout = layoutCards(position);
+    m_layout = layoutCards(m_game.position());
+    CardStage::Change change;
+    change.reverse = true;
+    const auto stock = centeredOn(m_stock);
+    int order = 0;
     for (int row = 0; row < 6; ++row) {
         for (int column = 0; column < Spider::ColumnCount; ++column) {
-            if (row < position.columns[column].size()) {
-                m_motion.add(position.columns[column][row], stockOrigin(layout), layout.cards[column][row], column, row,
-                             (row * Spider::ColumnCount + column) * 9);
+            if (row < m_layout.cards[column].size()) {
+                change.arrivals.append({{column, row}, {}, stock, order++ * Style::NewDealStagger, Style::NewDealTravel, true});
             }
         }
     }
-    m_motion.start(260);
+    m_stage.change(m_layout.cards, change);
 }
 
 void SpiderBoard::showHint(Spider::Move move)
 {
     resetInteraction();
     m_hint = move;
+    m_hintElapsed = 0;
+    if (!move.isDeal()) {
+        m_hintTicker.start();
+    }
+    update();
+}
+
+void SpiderBoard::clearHint()
+{
+    if (m_hint) {
+        m_hint.reset();
+        m_hintTicker.stop();
+        update();
+    }
 }
 
 bool SpiderBoard::event(QEvent *event)
@@ -348,6 +407,12 @@ bool SpiderBoard::event(QEvent *event)
     case QEvent::TouchEnd: {
         const auto &points = static_cast<QTouchEvent *>(event)->points();
         if (event->type() == QEvent::TouchBegin) {
+            const auto *control = childAt(points.front().position().toPoint());
+            if (control && !control->testAttribute(Qt::WA_TransparentForMouseEvents)) {
+                // Let the stock button have it as a mouse event.
+                event->ignore();
+                return false;
+            }
             m_touchActive = points.size() == 1;
             if (m_touchActive) {
                 press(points.front().position());
@@ -366,10 +431,13 @@ bool SpiderBoard::event(QEvent *event)
         event->accept();
         return true;
     }
+    case QEvent::Resize:
+        relayout();
+        break;
     case QEvent::WindowDeactivate:
     case QEvent::Hide:
-    case QEvent::Resize:
-        m_motion.clear();
+        cancelPress();
+        m_stage.finish();
         [[fallthrough]];
     case QEvent::TouchCancel:
     case QEvent::UngrabMouse:
