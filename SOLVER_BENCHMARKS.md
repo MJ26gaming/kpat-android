@@ -188,7 +188,25 @@ collections.
 Positions that no width solves pay for all of them. After dealing three
 rows of deals 1–60, two-suit means fell from 32.7 to 17.0 ms with 46 wins
 instead of 42. Four-suit means rose from 29.6 to 44.8 ms, and the maximum
-from 86 to 152 ms, with 13 wins instead of 10. Not yet timed on the phone.
+from 86 to 152 ms, with 13 wins instead of 10.
+
+On the Galaxy S24, one worker, one process and one run per position, while
+charging. The first four rows are face-down deals 1–15. The last two are
+deals 1–30 after dealing three rows.
+
+| Positions | Wins, 150 | Wins, narrow first | Mean ms | Max ms |
+|---|---:|---:|---:|---:|
+| 1 suit | 15 | 15 | 226.8 → 29.1 | 379.0 → 47.8 |
+| 2 suits | 15 | 15 | 155.5 → 17.4 | 228.2 → 38.3 |
+| 3 suits | 14 | 15 | 148.4 → 19.8 | 196.7 → 35.0 |
+| 4 suits | 14 | 14 | 152.0 → 50.7 | 211.6 → 125.1 |
+| 2 suits, 3 rows | 21 | 24 | 47.1 → 23.2 | 123.2 → 84.1 |
+| 4 suits, 3 rows | 4 | 5 | 46.9 → 66.5 | 112.6 → 198.7 |
+
+On four-suit deals 1–4 in the same session, the original search averaged
+928.7 ms, width 150 184.7 ms and narrow first 37.5 ms. The original took
+761.1 ms in the earlier session below, so do not compare times across
+sessions. The expansion rewrite was not timed separately on the phone.
 
 ### Individual solve latency at width 150
 
